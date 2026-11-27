@@ -23,6 +23,11 @@
 // include is here.
 #include <cstring>
 
+// boot.conf's parser, needed by the member that keeps what the file said (see
+// `TBootConfig mConfig` below).  It is a header of the port's own, it needs
+// nothing from Circle, and it is the file `make check-bootconf` compiles.
+#include "platform/boot_config.h"
+
 // Where the emulator looks for things on the SD card.  One place, so the
 // kernel and the core cannot disagree.
 //
@@ -69,7 +74,82 @@
 //    platform functions declared in platform/bare_env.h, which are the layer
 //    that knows about DOSBox.  Keeping the boundary there is what lets the
 //    platform layer be read on its own.
-class CKernel : public CStdlibAppStdio
+// ---------------------------------------------------------------------------
+// .83: the base class brings the network, and the port brings the waiting
+// ---------------------------------------------------------------------------
+//
+// IPX is UDP inside, and UDP has to come from somewhere.  circle-stdlib has one
+// class that brings the network up, `CStdlibAppNetwork`
+// (circle-stdlib/include/circle_stdlib_app.h), and this port inherits from it
+// instead of owning an equivalent by hand: it is the same chain one step further
+// along, CStdlibAppNetwork -> CStdlibAppStdio -> CStdlibAppScreen -> CStdlibApp,
+// so everything the port already did keeps working and only the network is new.
+//
+// What it adds:
+//
+//   CNetSubSystem mNet         the stack.  boot.conf's net=/ip=/netmask=/gateway=
+//                              are applied to its CNetConfig just before
+//                              Initialize() (see kernel.cpp; the network needs
+//                              boot.conf, so it starts after the base class).
+//   CBcm4343Device mWLAN       the Pi's own WLAN chip (Pi 3/4/5/Zero W).
+//   CWPASupplicant mWPASupplicant
+//                              reads wpa_supplicant.conf from the card.
+//   CScheduler mScheduler      Circle's cooperative scheduler, inherited and NOT
+//                              declared here - it has a history (below).
+//
+// The order the base class needs is the one its own Initialize() uses; the
+// unbounded wait that comes with it is replaced by a bounded one, because this
+// port owns the screen (bare_net.h says why):
+//
+//   1. CStdlibAppNetwork::InitializeNoWaitForActivate ()   <- screen, USB, FatFs,
+//      stdio, and the network *object*; does not wait
+//   2. boot.conf is read here, because it is on the card the line above mounted
+//   3. mNet.GetConfig()->SetIPAddress/SetNetMask/SetDefaultGateway(), from it
+//   4. mNet.Initialize (FALSE)  and a bounded wait on mNet.IsRunning ()
+//   5. CGlueNetworkInit (mNet)  (the base class does it in its own Initialize,
+//      which this port does not call - see kernel.cpp)
+//
+// And what is NOT done, on purpose: `mNet.Process()` from the frame loop.
+// Circle's CNetSubSystem::Initialize() ends with `new CNetTask (this)`, a CTask
+// whose Run() loops on Process() and yields.  The frame loop yields to the
+// scheduler every frame, so the network task gets its slices by itself; calling
+// Process() as well would run DHCP and ARP twice per frame.
+//
+// ---------------------------------------------------------------------------
+// The scheduler, and the mistake this round made with it
+// ---------------------------------------------------------------------------
+//
+// `.83` first shipped with a `CScheduler mScheduler` declared in this class,
+// carried over from CStdlibAppStdio, which has none.  That was wrong, and it is
+// wrong in the worst way: Circle's CScheduler constructor is
+//
+//     assert (s_pThis == 0);
+//     s_pThis = this;
+//
+// so a second instance aborts the board *before the first line of the boot*.  And
+// there WAS a second one, because CStdlibAppNetwork declares
+//
+//     protected: CScheduler mScheduler;
+//
+// by itself.  Two consequences, both worth remembering:
+//
+//   * Derived members are constructed BEFORE the base subobject, so the derived
+//     `mScheduler` is the one that sets s_pThis first and the base's constructor
+//     is the one that asserts.  The abort came from the base class, not from
+//     this one.
+//   * It did not look like a bug in the source: Circle's assert in a bare-metal
+//     build ends in halt(), and a Pi that never lights its screen after the
+//     rainbow looks like a dead card or a wrong kernel name in config.txt.
+//
+// So this class declares no scheduler of its own.  It inherits one from
+// CStdlibAppNetwork, which is the one CScheduler::Get() returns and the one
+// bare_input.cpp and libc++'s std::thread already use.
+//
+// (The .54 note that used to live here - "CStdlibAppStdio has no scheduler, so
+// Get() returned null and CTask's constructor dereferenced it" - was correct at
+// the time and stopped being relevant at .83, when the base class changed.)
+//
+class CKernel : public CStdlibAppNetwork
 {
 public:
 	CKernel (void);
@@ -80,25 +160,17 @@ public:
 	virtual void Cleanup (void) override;
 
 private:
-	/// \brief Circle's cooperative scheduler.
+
+	/// \brief Everything boot.conf said, read once at the start of Initialize().
 	///
-	/// Nothing calls it directly.  It is a member because *constructing* it is
-	/// what makes a scheduler exist, and two things depend on one existing:
+	/// It is a member and not a local because two different stages need it at two
+	/// different moments: the network, which is started while the base class's
+	/// Initialize() has only just returned, and the display, which is created a
+	/// little later.  Reading the file twice would be two chances to read it
+	/// differently, and the values cannot change during a session.
 	///
-	///   * libc++'s std::thread, which DOSBox-core uses inside retro_load_game()
-	///     to run the emulator.  circle-stdlib's __libcpp_thread_create() builds
-	///     a CLibCXXTask, i.e. a Circle CTask, and CTask's constructor ends with
-	///     CScheduler::Get()->AddTask(this).
-	///   * bare_input.cpp, which yields to pace USB polling.
-	///
-	/// CScheduler has no Initialize() - its constructor sets the static instance
-	/// pointer and Get() returns it.  CStdlibAppStdio does not have a scheduler
-	/// member (only CStdlibAppNetwork does), so before this member existed
-	/// Get() returned null and CTask's constructor dereferenced it.  The emulator
-	/// died inside std::thread without a single log line, which is exactly what
-	/// the boot showed: "Setting pixel format to RETRO_PIXEL_FORMAT_XRGB8888."
-	/// and then silence.
-	CScheduler mScheduler;
+	/// Nothing writes to it after ReadBootConfig() returns.
+	TBootConfig mConfig;
 
 	/// \brief How much of the boot is written to the screen once the port owns
 	///	   it: 2 = everything, 1 = this port's lines only (boot.conf

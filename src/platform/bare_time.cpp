@@ -50,8 +50,19 @@
 
 #include <circle/logger.h>
 #include <circle/timer.h>
+#include <circle/device.h>
+
+#include "bare_logtee.h"
+
+// Defined by the Makefile (APP_DEFINES), the same string `make version` prints.
+// The fallback keeps a stale object file from breaking a build configured
+// without it - the same arrangement DOSBOX_SNAPSHOT has in kernel.cpp.
+#ifndef BARE_LOG_BUILD
+#define BARE_LOG_BUILD "unknown"
+#endif
 
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 
 static const char FromTime[] = "time";
@@ -88,6 +99,33 @@ u64 MeasureTicksPerMicro (void)
 	const u64 nRaw1 = CTimer::GetClockTicks64 ();
 	const unsigned nUs1 = CTimer::GetClockTicks ();
 
+	// CTimer::SimpleusDelay() is safe here, and it is worth writing down why,
+	// because .85b recorded the opposite and was wrong.  Circle's timer.cpp:
+	//
+	//     SimpleusDelay (u):   nTicks = u * (CLOCKHZ / 1000000) + 1;
+	//                          while (GetClockTicks () - start < nTicks)
+	//
+	// and GetClockTicks() on AArch64 with USE_PHYSICAL_COUNTER - which
+	// include/circle/sysconfig.h:171 defines, and lib/timer.cpp:29 makes
+	// mandatory on a Pi 4 - returns
+	//
+	//      (unsigned) (nCNTPCT * CLOCKHZ / nCNTFRQ)
+	//
+	// i.e. *already scaled to CLOCKHZ*, not raw counter ticks.  So both sides of
+	// that comparison are in CLOCKHZ units and the wait is the length it says.
+	// The mistake is easy to make: nCNTPCT * CLOCKHZ / nCNTFRQ looks like a raw
+	// read with a stray multiply, and reading only the first half of the line
+	// gives "54x too long" - a convincing diagnosis with nothing behind it, made
+	// here and retracted here.
+	//
+	// The corollary is that on this port the calibration below CANNOT disagree:
+	// GetClockTicks64() and GetClockTicks() are the same counter with the same
+	// scaling, so the ratio is 1 by construction.  The board reports
+	// "clock counter: 1 ticks per microsecond (1 MHz)", which is correct and is
+	// not evidence that the ratio was measured - on AArch32 or a
+	// non-physical-counter build it would be a real measurement.  It stays
+	// because it costs 20 ms once and it is the line that would catch a firmware
+	// whose CNTFRQ disagrees with the counter.
 	CTimer::SimpleusDelay (static_cast<unsigned> (CalibrationMicros));
 
 	const u64 nRaw2 = CTimer::GetClockTicks64 ();
@@ -204,6 +242,16 @@ void BareLog (int nLevel, const char *pText)
 	// an argument rather than as a format.
 	CLogger::Get ()->Write (FromCore, severity, "%s", pText);
 
+	// Once CLogger's target is the port's own (.85, when a log file is being
+	// kept), that target paints the line - and it applied the same boot_log=
+	// level and repeat rules on the way.  Painting it here as well would be the
+	// same sentence twice whenever the de-duplication table happened to be full,
+	// so the rest of this function is the log_file=off path only.
+	if (BareLogOwnsPainting ())
+	{
+		return;
+	}
+
 	// One class of error is not worth a line on the display: dosbox-core logs
 	// an error per core option when the frontend does not answer
 	// RETRO_ENVIRONMENT_GET_VARIABLE.  This port answers five of them from
@@ -277,8 +325,17 @@ void BareLog (int nLevel, const char *pText)
 
 		if (nKeys < MaxKeys)
 		{
-			strncpy (Key[nKeys], pText, sizeof Key[0] - 1);
-			Key[nKeys][sizeof Key[0] - 1] = '\0';
+			// A bounded copy, and deliberately cut at 95 characters: two lines
+			// that differ only past that compare equal, which is fine for a
+			// screen that cannot show the rest anyway.  memcpy + an explicit
+			// terminator instead of `strncpy (dst, src, sizeof - 1)`, which is
+			// correct but which every compiler must warn about because it
+			// cannot see the terminator on the next line.  .90: that warning
+			// was real and is gone.
+			const size_t nLength = strlen (pText);
+			const size_t nCopy = nLength < sizeof Key[0] - 1 ? nLength : sizeof Key[0] - 1;
+			memcpy (Key[nKeys], pText, nCopy);
+			Key[nKeys][nCopy] = '\0';
 			nKeys++;
 		}
 
@@ -286,4 +343,270 @@ void BareLog (int nLevel, const char *pText)
 	}
 
 	BareVideoStatusPrint (pText);
+}
+
+// ---------------------------------------------------------------------------
+// The log's second destination: a file on the card (.85, bare_env.h explains why)
+// ---------------------------------------------------------------------------
+//
+// Shape, and it is deliberately shallow:
+//
+//   CLogger  ->  CBareLogTarget::Write()   the port's own CDevice
+//                   |
+//                   +-- paints the line, exactly as .68 did (MaybeLogLine)
+//                   +-- CBareLogFile::Write()  buffer, 4 KB, flushed at 3/4 or 2 s
+//                                 |
+//                                 +-- CBareLogFileDevice::Write()  fwrite to FILE*
+//
+// So there is one place that sees every line (the target), one place that decides
+// what is painted (MaybeLogLine, which is the old body of BareLog() unchanged) and
+// one place that decides what is kept (CBareLogFile, host-tested by
+// `make check-logtee`).  Before .85 the target was never touched: Report() painted
+// its own lines and BareLog() painted the core's, and Circle's own messages
+// ("genet: MAC address is ...") reached only tty1 - which is why the first network
+// test needed a serial cable.
+//
+// boot_log= keeps its meaning and does not gain one: it decides what is painted.
+// The file gets everything, including on a card with boot_log = off, because "do
+// not cover the game with text" and "do not keep the record" are different
+// requests and .84 only had the first.
+
+namespace {
+
+class CBareLogFileDevice : public CDevice, public TBareLogFileSink
+{
+public:
+	CBareLogFileDevice (void) : m_pFile (nullptr) {}
+
+	~CBareLogFileDevice (void) override
+	{
+		Close ();
+	}
+
+	boolean Open (const char *pPath)
+	{
+		Close ();
+
+		m_pFile = fopen (pPath, "w");
+		if (m_pFile == nullptr)
+		{
+			return FALSE;
+		}
+
+		// Unbuffered on purpose: the buffer that matters is CBareLogFile's.
+		// Two layers would turn "flushed to the file" into "flushed to a buffer",
+		// which is precisely the lie this feature must not tell.
+		setvbuf (m_pFile, nullptr, _IONBF, 0);
+
+		return TRUE;
+	}
+
+	void Close (void)
+	{
+		if (m_pFile != nullptr)
+		{
+			fclose (m_pFile);
+			m_pFile = nullptr;
+		}
+	}
+
+	int Write (const void *pBuffer, size_t nCount) override
+	{
+		if (m_pFile == nullptr)
+		{
+			return -1;
+		}
+
+		return (int) fwrite (pBuffer, 1, nCount, m_pFile);
+	}
+
+private:
+	FILE *m_pFile;
+};
+
+// File objects with static storage duration, not new: the log outlives
+// everything and a failed allocation here would be a failed allocation during
+// logging, i.e. the worst possible moment.  A card with log_file = off never
+// touches them.
+CBareLogFileDevice s_LogFileDevice;
+CBareLogFile s_LogFile (&s_LogFileDevice);
+boolean s_bLogFileOpen = FALSE;
+
+CDevice *s_pPreviousTarget = nullptr;
+boolean s_bTargetInstalled = FALSE;
+CLogger *s_pLogger = nullptr;
+
+// The whole of what the screen gets, and it is the body BareLog() had before
+// .85: the boot_log= level, the repeat suppression, and nothing else.
+void PaintLine (const char *pText)
+{
+	if (pText == nullptr || pText[0] == '\0')
+	{
+		return;
+	}
+
+	// boot_log=quiet / off in boot.conf.  This suppresses the DISPLAY, never
+	// the file: the line has already been written to CLogger, and the target
+	// below keeps it whatever this decides.
+	if (!BareLogDisplayEnabled ())
+	{
+		return;
+	}
+
+	// Not stacked without limit: identical text is painted once, and any
+	// different line releases the suppression so a later repeat is shown
+	// again.  (Long version, with the .61 incident that caused it, in the
+	// round where this was written; the rule is the important part.)
+	{
+		constexpr size_t MaxKeys = 8;
+
+		static char Key[MaxKeys][96];
+		static unsigned nKeys = 0;
+		static const char *pLast = nullptr;
+
+		if (pLast != nullptr && strcmp (pLast, pText) == 0)
+		{
+			return;
+		}
+
+		bool bKnown = false;
+		for (unsigned i = 0; i < nKeys; i++)
+		{
+			if (strcmp (Key[i], pText) == 0)
+			{
+				bKnown = true;
+				break;
+			}
+		}
+
+		if (bKnown)
+		{
+			return;
+		}
+
+		if (nKeys < MaxKeys)
+		{
+			// A bounded copy, and deliberately cut at 95 characters: two lines
+			// that differ only past that compare equal, which is fine for a
+			// screen that cannot show the rest anyway.  memcpy + an explicit
+			// terminator instead of `strncpy (dst, src, sizeof - 1)`, which is
+			// correct but which every compiler must warn about because it
+			// cannot see the terminator on the next line.  .90: that warning
+			// was real and is gone.
+			const size_t nLength = strlen (pText);
+			const size_t nCopy = nLength < sizeof Key[0] - 1 ? nLength : sizeof Key[0] - 1;
+			memcpy (Key[nKeys], pText, nCopy);
+			Key[nKeys][nCopy] = '\0';
+			nKeys++;
+		}
+
+		pLast = Key[nKeys - 1];
+	}
+
+	BareVideoStatusPrint (pText);
+}
+
+class CBareLogTarget : public CDevice
+{
+public:
+	int Write (const void *pBuffer, size_t nCount) override
+	{
+		if (pBuffer == nullptr || nCount == 0)
+		{
+			return (int) nCount;
+		}
+
+		// Screen: a line longer than this is cut here and reaches the file
+		// whole, because the file is written from pBuffer below.  256 is
+		// STATUS_LINE_CHARS and then some; the screen cannot hold more anyway.
+		char Line[256];
+		const size_t nLength = nCount < sizeof Line - 1 ? nCount : sizeof Line - 1;
+		memcpy (Line, pBuffer, nLength);
+		Line[nLength] = '\0';
+		PaintLine (Line);
+
+		// File: buffered, and a no-op when log_file = off.
+		if (s_bLogFileOpen)
+		{
+			s_LogFile.Write (pBuffer, nCount, (u32) (BareMicros () / 1000));
+		}
+
+		return (int) nCount;
+	}
+};
+
+CBareLogTarget s_LogTarget;
+
+} // namespace
+
+boolean BareLogOwnsPainting (void)
+{
+	return s_bTargetInstalled;
+}
+
+void BareLogOpen (const char *pPath)
+{
+	if (pPath == nullptr || pPath[0] == '\0' || s_bLogFileOpen)
+	{
+		return;
+	}
+
+	// The target becomes the port's before the file is even tried, so that a card
+	// whose log file cannot be opened keeps the .68 behaviour (the screen paints
+	// Circle's lines as well) instead of losing them altogether.
+	CLogger *const pLogger = CLogger::Get ();
+	if (s_pLogger == nullptr)
+	{
+		CDevice *const pTarget = pLogger->GetTarget ();
+		if (pTarget != &s_LogTarget)
+		{
+			s_pPreviousTarget = pTarget;
+			pLogger->SetNewTarget (&s_LogTarget);
+		}
+
+		s_pLogger = pLogger;
+	}
+
+	s_bTargetInstalled = TRUE;
+
+	if (!s_LogFileDevice.Open (pPath))
+	{
+		// One line, on the screen and on tty1: a card that asked for a log and
+		// did not get one has to hear about it.  The boot goes on.
+		pLogger->Write ("log", LogWarning,
+			"cannot write %s; the log stays on the screen only", pPath);
+		return;
+	}
+
+	s_bLogFileOpen = TRUE;
+
+	// Self-describing: a log that does not say which build produced it is a log
+	// about nothing.  BARE_LOG_BUILD is the Makefile's version string, the same
+	// one "make version" prints, so a log and a bug report can be matched up
+	// without asking.
+	pLogger->Write ("log", LogNotice, "%s opened (BM-DOS %s)", pPath,
+		BARE_LOG_BUILD);
+}
+
+void BareLogClose (void)
+{
+	if (!s_bLogFileOpen)
+	{
+		return;
+	}
+
+	s_LogFile.FlushNow ();
+	s_LogFileDevice.Close ();
+	s_bLogFileOpen = FALSE;
+
+	s_bTargetInstalled = FALSE;
+
+	// And the target goes back to what it was, so that anything logged after
+	// this (the shutdown lines, Circle's own) does not land nowhere.
+	if (s_pLogger != nullptr)
+	{
+		s_pLogger->SetNewTarget (s_pPreviousTarget);
+		s_pLogger = nullptr;
+		s_pPreviousTarget = nullptr;
+	}
 }

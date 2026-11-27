@@ -47,6 +47,24 @@
 #define RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME                18
 #define RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO                 32
 #define RETRO_ENVIRONMENT_SET_VARIABLES                      16
+// .85b: the option list.  bare_libretro.cpp keeps the values the core hands over
+// so that GET_VARIABLE can answer something the core recognises for the options
+// this port does not decide.  The numbers are libretro.h's (deps/common/include).
+#define RETRO_ENVIRONMENT_SET_CORE_OPTIONS                   53
+#define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL              54
+#define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2                67
+#define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL           68
+// .87: the two commands that were missing from this stand-in, found by
+// check-kernel refusing to compile the arms that use them.  A stand-in that only
+// has the commands the port used to talk about is a stand-in that hides the next
+// one - which is exactly what happened here: the real libretro.h has had
+// GET_CORE_OPTIONS_VERSION (52) all along, and without it the core delivered its
+// options through the legacy v0 interface.
+#define RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION           52
+// The visibility flag the core sends once per option per delivery.  Its payload is
+// { const char *key; bool visible; } - a struct that starts exactly like a
+// definition, which is why it needs its own arm (see check-envcases).
+#define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY           63
 #define RETRO_ENVIRONMENT_SHUTDOWN                           7
 
 // libretro.h, verbatim from the real one (deps/common/include/libretro.h): the
@@ -58,6 +76,73 @@ struct retro_variable
 {
 	const char *key;
 	const char *value;
+};
+
+// libretro.h, verbatim: the payload of RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY.
+// Here for the same reason retro_variable is: an arm of the switch reads it, and a
+// stand-in that cannot describe the struct cannot catch a wrong cast to it.
+struct retro_core_option_display
+{
+	const char *key;
+	bool visible;
+};
+
+// The option tables the core hands over in SET_CORE_OPTIONS* (.85b).  Verbatim
+// from the vendored libretro.h, minus the comments, because the layouts have to be
+// the real ones: these are arrays of structs the CORE owns and the file walks them
+// by pointer.  RETRO_NUM_CORE_OPTION_VALUES_MAX is libretro's own bound.
+#define RETRO_NUM_CORE_OPTION_VALUES_MAX 128
+
+struct retro_core_option_value
+{
+	const char *value;
+	const char *label;
+};
+
+struct retro_core_option_definition
+{
+	const char *key;
+	const char *desc;
+	const char *info;
+	retro_core_option_value values[RETRO_NUM_CORE_OPTION_VALUES_MAX];
+	const char *default_value;
+};
+
+struct retro_core_option_v2_category
+{
+	const char *key;
+	const char *desc;
+	const char *info;
+};
+
+struct retro_core_option_v2_definition
+{
+	const char *key;
+	const char *desc;
+	const char *desc_categorized;
+	const char *info;
+	const char *info_categorized;
+	const char *category_key;
+	retro_core_option_value values[RETRO_NUM_CORE_OPTION_VALUES_MAX];
+	const char *default_value;
+};
+
+struct retro_core_options_v2
+{
+	retro_core_option_v2_category *categories;
+	retro_core_option_v2_definition *definitions;
+};
+
+struct retro_core_options_v2_intl
+{
+	retro_core_options_v2 *us;
+	retro_core_options_v2 *local;
+};
+
+struct retro_core_options_intl
+{
+	retro_core_option_definition *us;
+	retro_core_option_definition *local;
 };
 
 enum retro_log_level

@@ -33,6 +33,8 @@
 #include <cstdio>
 #include "platform/bare_env.h"
 #include "platform/bare_storage.h"
+#include "platform/bare_net.h"
+#include "platform/bare_sdlnet.h"
 
 #include <circle/logger.h>
 #include <circle/timer.h>
@@ -49,20 +51,44 @@
 // [mixer] rate= in sd/dosbox.conf; a mismatch is audible as pitch shift.
 static constexpr unsigned MixerRate = 44100;
 
-// Constructor: the three members that have a value before Initialize() runs.
+// Constructor: the members that have a value before Initialize() runs.
 //
-//   mScheduler     is a CScheduler member, and *constructing* it is the whole
-//                  point (see kernel.h): it sets the static instance pointer
-//                  that libc++'s std::thread and bare_input.cpp both need, so it
-//                  has to happen before anything else is constructed.  Being a
-//                  member gives exactly that, with no call to make.
+//   (the scheduler)  is not listed here any more: its construction is the whole
+//                  point - it sets the static instance pointer that libc++'s
+//                  std::thread and bare_input.cpp both need, so it has to happen
+//                  before anything else is constructed - but it is no longer a
+//                  member of this class.  CStdlibAppNetwork has one, and Circle
+//                  allows exactly one per program (CScheduler's constructor
+//                  asserts s_pThis == 0).  Declaring a second one here was `.83`'s
+//                  first board bug: two schedulers, an assert, a Pi that never
+//                  leaves the rainbow screen.  See kernel.h.
 //   m_nStatusLine  which line of the status overlay the next Report() goes to.
 //   m_bDisplayOwned FALSE until BareVideoInit() has succeeded, so that Report()
 //                  knows whether it has a screen to write to.
 //
 // The base class ("dosbox") is what names the kernel in the Circle log.
+//
+// .83: CStdlibAppNetwork, not CStdlibAppStdio.  Three of its seven arguments are
+// decided by this constructor and the other four are defaults that must not be
+// touched, so they are spelled out here rather than left implied:
+//
+//   "dosbox"    the kernel name, logged by Circle as DOSBox always was.
+//   "SD:"       the partition circle-stdlib mounts.  The default of
+//                CStdlibAppStdio; written down because the network's WLAN
+//                settings file is found through the same mount, and a partition
+//                name that drifted would break IPX in a way that points nowhere.
+//   0, 0, 0, 0   DHCP.  A null IP address *is* DHCP for Circle's CNetSubSystem
+//                constructor (m_bUseDHCP = pIPAddress == 0).  The four zeroes are
+//                not "an empty address": see bare_net.h, and note that
+//                boot.conf's net=/ip= are read *after* this line has run, which
+//                is why they are applied in Initialize() and not here.
+//   Ethernet     the weaker default.  Initialize() overrides it with
+//                BareNetChooseDevice(), which answers WLAN when the card holds a
+//                wpa_supplicant.conf.  Two-step on purpose: the network object
+//                has to exist before there is a card to look at, and this is the
+//                value that does nothing when nothing is connected.
 CKernel::CKernel (void)
-:	CStdlibAppStdio ("dosbox"),
+:	CStdlibAppNetwork ("dosbox", "SD:", 0, 0, 0, 0, NetDeviceTypeEthernet),
 	m_nBootLogLevel (2),
 	m_bReportForced (FALSE),
 	m_nStatusLine (0),
@@ -185,6 +211,11 @@ void CKernel::Cleanup (void)
 			: bare_storage::FooterFailure (Report));
 	}
 
+	// The log file last, and before stdio goes away: it lives on the card, and
+	// what is still buffered is flushed here.  Not in the frame loop
+	// (bare_logtee.h says why two seconds and not every line).
+	BareLogClose ();
+
 	CStdlibAppStdio::Cleanup ();
 }
 
@@ -205,12 +236,33 @@ void CKernel::Report (const char *pFormat, ...)
 
 	// Always the console: that is what ends up on the serial port for
 	// anyone watching with a cable, and it is the log that survives a hang.
-	CLogger::Get ()->Write (GetKernelName (), LogNotice, "%s", Buffer);
+	//
+	// LogDebug, not LogNotice, and the .85 board log is why.  The port's nine
+	// key-hint lines ("PetSis show/hide the status panel", ...) are for the screen
+	// and for somebody with a serial cable; in SD:/dosbox.log they are nine lines
+	// of prose in front of the only thing a bug report needs, which is what the
+	// machine did.  At LogDebug they still reach the screen - that path is
+	// BareVideoStatusPrint() below and knows nothing about severity - and they are
+	// still on tty1 and in the serial log; what they stop doing is filling the
+	// file that is meant to be read on a PC.  The core's own messages arrive
+	// through BareLog() at their own severity and are unaffected.
+	CLogger::Get ()->Write (GetKernelName (), LogDebug, "%s", Buffer);
 
 	// m_nBootLogLevel == 0 silences this port's progress, but never a failure:
 	// a boot that stops because the display mode does not match has to say so on
 	// the screen even when boot_log=off, or the card looks dead.
 	if (!m_bDisplayOwned || (m_nBootLogLevel == 0 && !m_bReportForced))
+	{
+		return;
+	}
+
+	// One painter, and which one depends on one fact: with a log file open (.85)
+	// CLogger's target is the port's own device and it paints every line, this
+	// one included - so painting here as well would put the same sentence on the
+	// screen twice, in two different places.  With log_file = off nothing changed
+	// from .84: the target is whatever Circle had and this is where the line is
+	// painted.  The file still gets both cases' lines, either way.
+	if (BareLogOwnsPainting ())
 	{
 		return;
 	}
@@ -243,9 +295,73 @@ const char *CKernel::PickContent (void) const
 
 boolean CKernel::Initialize (void)
 {
+	// Where the boot's time goes.  .85's board log showed a SoundFont being read
+	// from the SD card at 1.2 MB/s (5.9 s for 7.4 MB) inside a boot that reached
+	// its first frame at 8.0 s, and nothing in the log said which phase that was:
+	// "DOS tarda mucho en salir" had no answer because no phase had a clock.
+	//
+	// Two marks, and the totals are printed at the end (boot_timing = off turns
+	// the print off; the clocks cost two reads).
+	const u64 nBootStartMicros = BareMicros ();
+	u64 nNetReadyMicros = 0;
+	// ---------------------------------------------------------------------
+	// The base class: screen, USB, FatFs, stdio, newlib - and NOT the network
+	// ---------------------------------------------------------------------
+	//
+	// `CStdlibAppStdio::Initialize()`, not `CStdlibAppNetwork::`'s, and that
+	// distinction is the bug the Pi 400 found.  CStdlibAppNetwork has two entry
+	// points, and BOTH of them bring the network up:
+	//
+	//   Initialize()                  CStdlibAppStdio::Initialize()
+	//                                 + InitializeNoWaitForActivate()
+	//                                 + the unbounded wait + CGlueNetworkInit
+	//   InitializeNoWaitForActivate() CStdlibAppStdio::Initialize()
+	//                                 + mWLAN.Initialize() if WLAN
+	//                                 + mNet.Initialize (false)      <-- network
+	//                                 + mWPASupplicant.Initialize() if WLAN
+	//
+	// There is no "stdio part without the wait": both named methods start the
+	// network.  So the only way to get screen, USB, FatFs and newlib *without* the
+	// network being started before boot.conf has been read is to call the class
+	// that has exactly that.  This line does.
 	if (!CStdlibAppStdio::Initialize ())
 	{
 		return FALSE;
+	}
+
+	// ---------------------------------------------------------------------
+	// The card's settings - and they can only be read now
+	// ---------------------------------------------------------------------
+	//
+	// The position of this call is not a preference.  `ReadBootConfig()` opens
+	// BOOT_CONFIG, which is "SD:/boot.conf", and there is no SD: mount until the
+	// call above has returned.  Before it, the open fails and the parser falls
+	// back to every default *by design* - a card without the file is not an error
+	// - so the whole file would be ignored in silence.  A boot that looks fine and
+	// obeys nothing is the hardest kind of failure to see, and this line is where
+	// it would have come from.
+	//
+	// The values are kept in a member and not in a local because two later stages
+	// need them at two different moments: the network (right below) and the display
+	// (further down, where the frame buffer is created).  Reading the file twice
+	// would be two chances to read it differently; it cannot change during a
+	// session.
+	ReadBootConfig (&mConfig);
+
+	// --- the log, in a file on the card as well as on the screen -----------
+	//
+	// Here, and not earlier: the path is one of the settings just read, and the
+	// card has to be mounted (CStdlibAppStdio::Initialize() above did that).
+	// Opening it here means every interesting line of the boot - the device, the
+	// MAC, DHCP, the emulation core reading its .conf - is in the file.  The one
+	// thing that is not is what Circle printed before this point, and that is
+	// Circle's own console banner.
+	//
+	// log_file = off is a valid answer: then there is no file and nothing below
+	// changes.  See bare_env.h / bare_logtee.h for the cost and the buffering.
+	if (mConfig.bHaveLogFile)
+	{
+		BareLogOpen (mConfig.LogFile);
 	}
 
 	// --- the clock, before anything measures time -------------------------
@@ -266,15 +382,343 @@ boolean CKernel::Initialize (void)
 	// once, below, after BareVideoInit, where it lands on the screen that stays.
 
 	// --- the port's own settings ------------------------------------------
-	// Read before the frame buffer exists, because the display mode is one of
-	// them, and before the logger loses the screen, so that a bad file is
-	// reported where it can still be read.
-	TBootConfig Config;
-	ReadBootConfig (&Config);
+	// Already read (mConfig, at the top, because the network needed it first);
+	// this is the name the rest of the function uses for them.  A reference and
+	// not a copy, so that there is one set of values in this object and not two
+	// that can drift.
+	//
+	// The file is read before the frame buffer exists, because the display mode
+	// is one of these values, and before the logger loses the screen, so that a
+	// bad file is reported where it can still be read.
+	TBootConfig &Config = mConfig;
 	if (Config.Warning[0] != '\0')
 	{
 		Report ("%s", Config.Warning);
 	}
+
+	// --- the network ---------------------------------------------------------
+	//
+	// Three ways to get this wrong have been paid for already, so the shape is
+	// written down once, here, and not inferred from the code:
+	//
+	//   (A) `InitializeNoWaitForActivate()` is NOT "the stdio part without the
+	//       wait": it starts the network.  Calling it and then doing the network
+	//       here started it twice, and on the Pi 400 the second
+	//       CBcm54213Device::Initialize() hit
+	//           assert (!m_bInterruptConnected);        (lib/bcm54213.cpp:670)
+	//       The log proved the double start with no guessing: `genet: MAC address
+	//       is ...` appeared twice.
+	//
+	//   (B) The unbounded `while (!mNet.IsRunning())` that CStdlibAppNetwork's
+	//       own Initialize() ends with is wrong here: this port owns the screen,
+	//       and a card with no cable would stand on a blank screen for ever.  The
+	//       wait is bounded, below, and it is a constant with a log line.
+	//
+	//   (C) Retrying on the OTHER device after a failed mNet.Initialize() looked
+	//       sensible - a WLAN card with no firmware should fall back to a cable -
+	//       and it was removed in .84.  A failed Initialize() has already
+	//       re-entered the device layer, and a device whose init got as far as
+	//       connecting its interrupt asserts on the second pass (see
+	//       BARE_NET_MAX_ATTEMPTS in bare_net.h).  So: **one device, one attempt,
+	//       chosen by what is on the card**, and if it does not come up the log
+	//       says so and DOS starts without a network.  "WLAN first, Ethernet as
+	//       reserve" is a wish, not a contract this code can keep safely.
+	//
+	// The order inside one attempt is Circle's own WLAN sample
+	// (addon/wlan/sample/hello_wlan/kernel.cpp: m_EMMC, m_WLAN, m_Net,
+	// m_WPASupplicant): hardware, stack, and the supplicant last - it needs a
+	// running stack to join anything.
+	if (Config.bNetOff)
+	{
+		Report ("%s", BareNetDescribe (&Config, BARE_NET_OFF, 0));
+	}
+	else
+	{
+		const TNetDeviceType Device = (TNetDeviceType) BareNetDevice ();
+
+		// Read by CNetDeviceLayer when it looks for a device, so it has to be
+		// set before the stack is initialised.
+		mDeviceType = Device;
+
+		boolean bGoOn = TRUE;
+
+		if (Device == NetDeviceTypeWLAN)
+		{
+			// Verified, not assumed: CBcm4343Device::Initialize() is what
+			// registers the net device with Circle (AddNetDevice(), the last
+			// line of addon/wlan/bcm4343.cpp).  Without it the device layer finds
+			// nothing of type WLAN, and mNet.Initialize() returns FALSE.  The
+			// driver reads its firmware from the card (/firmware/), which is why
+			// this runs after FatFs was mounted above.
+			if (mWLAN.Initialize ())
+			{
+				Report ("net: device WLAN");
+			}
+			else
+			{
+				// Circle has already logged its own reason (no firmware file, no
+				// chip).  There is no second device: see (C) above.
+				Report ("net: WLAN device did not start; no network this boot");
+				bGoOn = FALSE;
+			}
+		}
+		else
+		{
+			Report ("net: device Ethernet");
+		}
+
+		boolean bNetUp = FALSE;
+
+		if (bGoOn)
+		{
+			// The addresses go in immediately before the stack starts, because
+			// CNetSubSystem::Initialize() re-reads the config to decide DHCP
+			// (lib/net/netsubsystem.cpp: m_bUseDHCP = GetIPAddress()->IsNull()).
+			CNetConfig *const pNetConfig = mNet.GetConfig ();
+
+			if (BareNetIPAddress (&Config) != 0)
+			{
+				pNetConfig->SetIPAddress (BareNetIPAddress (&Config));
+			}
+
+			if (BareNetNetMask (&Config) != 0)
+			{
+				pNetConfig->SetNetMask (BareNetNetMask (&Config));
+			}
+
+			if (BareNetGateway (&Config) != 0)
+			{
+				pNetConfig->SetDefaultGateway (BareNetGateway (&Config));
+			}
+
+			// Circle's FALSE: do not wait inside Initialize().  The wait is
+			// below, bounded, where it can be timed and reported.
+			bNetUp = mNet.Initialize (FALSE) != FALSE;
+
+			if (bNetUp && Device == NetDeviceTypeWLAN)
+			{
+				// .89 tuvo aqui `mWLAN.RegisterConnectedProvider(&CWPASupplicant::
+				// IsConnected)`, escrito sin abrir hostap.  Esa linea no compila:
+				// en hostap @966cab4a, `CWPASupplicant::IsConnected()` es
+				// **private** (`wpa_supplicant/wpasupplicant.h:29`) y el registro ya
+				// lo hace `CWPASupplicant::Initialize()` por dentro
+				// (`wpasupplicant.cpp:47`).  Se quito en `.89b`.  Que el gate de la
+				// red no se abre no es por falta de registro: ver netgate_test.cpp,
+				// que modela `IsConnected()` = `wpa_state == WPA_COMPLETED`
+				// (`main_circle.cpp:28`) y el log de la placa, que no tiene ni una
+				// linea `CTRL-EVENT-CONNECTED` ni de handshake.
+
+				// Last, and only now: the supplicant needs the stack running to
+				// join the network.
+				if (!mWPASupplicant.Initialize ())
+				{
+					Report ("net: wpa_supplicant.conf refused; see the line above");
+				}
+			}
+			else if (!bNetUp)
+			{
+				Report ("net: the stack refused the device; no network this boot");
+			}
+		}
+
+		// --- newlib's view of the network, and IPX's ---------------------------
+		//
+		// Both of these only make sense when the stack actually came up, so both
+		// are inside this `if`.  Publishing a network to newlib (CGlueNetworkInit)
+		// or an address to the IPX layer when there is no network would be a
+		// statement about a stack that does not exist.
+		//
+		// CGlueNetworkInit (mNet) is what circle-stdlib's own
+		// CStdlibAppNetwork::Initialize() calls after its unbounded wait; this
+		// port does not call that method (it is the one that started the network
+		// too early).  Nothing here calls getaddrinfo() today, and the SDL_net
+		// layer does not need it either (it parses literals itself), so this is
+		// for whoever comes next rather than for IPX.
+		if (bNetUp)
+		{
+			CGlueNetworkInit (mNet);
+
+			// The SDL_net local address is NOT set here.  It used to be, and this
+			// block runs before the bounded wait below - which with DHCP means
+			// before there is an address.  At this point lib/net/dhcpclient.cpp
+			// has not even been asked: the config still holds 0.0.0.0, because
+			// CNetSubSystem::Process() is what creates the client and nothing has
+			// called it yet.  The layer was therefore configured with
+			// "me = 0.0.0.0" on a boot that then got a lease fine.  Nothing in
+			// the .86 log shows it (IPX never got that far: `Variable ipx::ipx
+			// updated to false`), and ResolveHost reports a zero address as its
+			// own error - so it was waiting to be blamed on the network.  It is
+			// set once, after the wait, from the same stack.
+		}
+
+		// --- the bounded wait --------------------------------------------------
+		//
+		// The wait is bounded because this port owns the screen: a card with no
+		// cable and no WLAN settings must reach DOS, and a boot that stands on a
+		// blank screen for ever is indistinguishable from a dead board.
+		//
+		// **Two bounds, not one**, and the .85 board log is why.  It measured the
+		// WLAN path end to end on a real card:
+		//
+		//     3.9 s   net: device WLAN
+		//     3.9 s   wpa: Setting country code to 'ES'
+		//     7.9 s   wpa: Trying to associate with cc:2d:21:47:e0:81
+		//    19.4 s   wpa: Associated with cc:2d:21:47:e0:81
+		//     ...     and the port had already written, at 6.9 s,
+		//     6.9 s   net: DHCP not up after boot wait; IPX will report no network
+		//
+		// So the 3 s bound fired four seconds before the first association attempt
+		// and twelve seconds before there was a link to ask DHCP on.  A cable is up
+		// in tens of milliseconds; an access point is not.  The cost of the longer
+		// bound is paid by the device that needs it (BARE_NET_JOIN_WAIT_MS, WLAN
+		// only) and never by Ethernet.
+		//
+		// The loop *yields* instead of sleeping, and that is not a detail: the
+		// scheduler is cooperative and Circle's CNetTask - the task
+		// CNetSubSystem::Initialize() starts for itself - only runs while
+		// somebody yields.  Sleeping here would be waiting for the network while
+		// forbidding the thing that brings it up.
+		//
+		// It also calls mNet.Process() once, and that one call is the difference
+		// between working and not, on Ethernet with DHCP.  From Circle's source,
+		// not from plausibility:
+		//
+		//   CNetSubSystem::IsRunning()   m_bUseDHCP && m_pDHCPClient == 0 -> FALSE
+		//                                else m_pDHCPClient->IsBound()
+		//   CNetSubSystem::Process()     creates the DHCP client, but only
+		//                                `if (m_NetDevLayer.IsRunning())`
+		//   CNetDeviceLayer::IsRunning() m_pDevice != 0 && m_pDevice->IsLinkUp()
+		//   CBcm54213Device::IsLinkUp()  `m_link`, set by UpdatePHY(), which is
+		//                                only called by CPHYTask - and CPHYTask is
+		//                                created by the same Process()
+		//
+		// One line, read twice, and both readings are needed: the Process() call
+		// is what creates the DHCP client, and CNetTask calling Process() for us
+		// is what keeps it going.  (That last line was inherited from .85 and is
+		// WRONG for WLAN, which is what .86 measured: CBcm4343Device::IsLinkUp()
+		// is `m_bLinkUp`, and addon/wlan/bcm4343.cpp sets it in
+		// OpenNetEventHandler() on `ether_event_link` - i.e. when the
+		// association completes, not from the start.  On WLAN both states are
+		// missing in turn: first the medium, then the lease.)
+		{
+			const u64 nStart = BareMicros ();
+			const u64 nBound = (Device == NetDeviceTypeWLAN
+					    ? (u64) BARE_NET_JOIN_WAIT_MS
+					    : (u64) BARE_NET_WAIT_MS) * 1000;
+
+			boolean bProcessed = FALSE;
+			boolean bLinkSeen = FALSE;
+			u64 nLinkMicros = 0;
+			while (BareMicros () - nStart < nBound)
+			{
+				if (mNet.IsRunning ())
+				{
+					break;		// the lease is in: the address was the goal
+				}
+
+				// With DHCP, the branch above is not the only way this wait can
+				// end, and .86's log is why.  Two different states hide behind
+				// "not running":
+				//
+				//   mNet.IsRunning()             the LEASE (dhcpclient IsBound)
+				//   mNet.GetNetDeviceLayer()     the MEDIUM (link up)
+				//
+				// On WLAN the medium goes up the instant the association
+				// succeeds.  .86 associated at 23.73 s and the port stopped
+				// 150 ms later, at 23.88, printing "no link yet" - a sentence
+				// that was already false when it was written.  The association
+				// had just happened, so Circle had not created the DHCP client
+				// yet (CNetSubSystem::Process() creates it only once the device
+				// layer is running), and a lease takes a request and a reply.
+				//
+				// So: once the link appears, keep waiting BARE_NET_DHCP_GRACE_MS
+				// for the lease, and stop on whichever comes first.  Not longer,
+				// because a DHCP server that does not answer is not going to
+				// answer in the next second either, and Circle keeps asking
+				// after the boot has moved on.
+				//
+				// (.89b: this branch has never been seen taken.  It needs
+				// `IsRunning()`, which on WLAN needs `IsConnected()`, which is
+				// `wpa_state == WPA_COMPLETED` - and no board log yet has a
+				// completed association: .88 and .89b both show `Associated with`
+				// followed by `CTRL-EVENT-DISCONNECTED ... reason=0` about six
+				// seconds later, four times, with no `CTRL-EVENT-CONNECTED` and no
+				// handshake line anywhere.  The code stays because it is the
+				// correct shape for the day the association completes; it is not
+				// claimed to work.)
+				if (mNet.GetNetDeviceLayer ()->IsRunning ())
+				{
+					if (!bLinkSeen)
+					{
+						bLinkSeen = TRUE;
+						nLinkMicros = BareMicros ();
+					}
+					else if (BareMicros () - nLinkMicros
+						 >= (u64) BARE_NET_DHCP_GRACE_MS * 1000)
+					{
+						break;
+					}
+				}
+
+				CScheduler::Get ()->Yield ();
+
+				if (!bProcessed)
+				{
+					mNet.Process ();
+					bProcessed = TRUE;
+				}
+			}
+		}
+
+		// --- what came of it ---------------------------------------------------
+		if (mNet.IsRunning ())
+		{
+			// The address Circle ended up with, read back and not echoed from
+			// boot.conf: with DHCP the two are different, and Circle's is the one
+			// IPX will send from.
+			u8 Address[4];
+			mNet.GetConfig ()->GetIPAddress ()->CopyTo (Address);
+
+			Report ("%s", BareNetDescribe (&Config, BARE_NET_READY, Address));
+
+			// Now there is an address to give.  IPX's ConnectToServer
+			// ("localhost") and IPX_StartServer's ResolveHost(NULL) both mean
+			// "me", and on bare metal there is no /etc/hosts to say what that
+			// is.  Read from the stack, never from boot.conf: with DHCP the two
+			// are different.
+			BareSDLNetSetLocalAddress (Address, 0);
+		}
+		else
+		{
+			// And *where* it stopped, because "DHCP not up" was the whole
+			// sentence in .85 and it hid a fifteen-second association behind
+			// a three-second wait.  Both numbers come from Circle's own state:
+			//
+			//   the device has no link  -> the wait ran out before the medium
+			//                              was up at all (cable, association);
+			//   link up, no lease       -> DHCP is the one that is late, and
+			//                              Circle keeps trying (the port is not
+			//                              waiting any more, but IPX works as
+			//                              soon as the lease arrives).
+			// Read here, not taken from the loop: the sentence is about the
+			// state at the moment it is written, and .86 printed "no link yet"
+			// 150 ms after an association had made it false.
+			const boolean bLinkNow = mNet.GetNetDeviceLayer ()->IsRunning ();
+
+			// The two sentences are the whole diagnosis of the network phase, so
+			// which one gets printed matters: ".86 printed 'link is up'" has been
+			// claimed in these notes and is **unproven** (that log has no port
+			// line after 25.75 s; see README).  What .89b does have is four
+			// board logs' worth of the other sentence, and now a reason for it.
+			Report ("%s%s", BareNetDescribe (&Config, BARE_NET_NOT_READY, 0),
+				bLinkNow ? "; link is up, DHCP is still asking"
+					 : "; no link yet: DHCP has not been asked");
+		}
+	}
+
+	// The network is the phase with no fixed cost: DHCP is milliseconds, a WLAN
+	// association is tens of seconds.
+	nNetReadyMicros = BareMicros ();
 
 	// --- how much of this boot goes on the screen --------------------------
 	//
@@ -438,6 +882,12 @@ boolean CKernel::Initialize (void)
 	// A ceiling from boot.conf goes in before the governor picks its levels, so
 	// that "cpu_max_mhz=1500" means what it says.
 	BareSysInfoSetCPUMax (Config.nCPUMaxMHz);
+
+	// governor = fixed: after the ceiling is known and before the first frame is
+	// judged.  See bare_env.h and boot_config.h - this exists so that a frame time
+	// can be measured against a clock that is not moving, which is the one thing
+	// the .85 log could not answer.
+	BareSysInfoGovernorPin (strcmp (Config.Governor, "fixed") == 0 ? TRUE : FALSE);
 	BareSysInfoSetPerformance ();
 
 	// --- audio ------------------------------------------------------------
@@ -528,10 +978,22 @@ boolean CKernel::Initialize (void)
 	{
 		const unsigned nMilliHz = BareCorePollRefreshMilliHz ();
 
-		if (nMilliHz != 0)
+		// Reported only when it is *not* the rate the boot will use.  The .85
+		// board log said, two lines apart:
+		//
+		//     dosbox: core: mode refreshes at 70.087 Hz
+		//     dosbox: pacing: 70 Hz from the core, running at 14286 us/frame
+		//
+		// which is one fact printed twice, in two spellings, and the frame loop
+		// has already printed the second.  The useful reading is the difference
+		// between the two - a core that announced 70.087 at load and then a
+		// different rate from the frame loop means a mode change nobody
+		// expected - so this line stays for that case and disappears from the
+		// ordinary one.  A zero (the "not announced" case) is still reported:
+		// that is the failure worth finding.
+		if (nMilliHz != 0 && nMilliHz == BareVideoRefreshMilliHz ())
 		{
-			Report ("core: mode refreshes at %u.%03u Hz",
-				nMilliHz / 1000, nMilliHz % 1000);
+			// nothing to add: the frame loop's "pacing:" line is the same number
 		}
 		else
 		{
@@ -544,6 +1006,25 @@ boolean CKernel::Initialize (void)
 	}
 
 	Report ("first frame...");
+
+	// --- what the boot cost, by phase --------------------------------------
+	//
+	// Three numbers, in one line, because they answer the only question that
+	// line has ever been asked: "why does DOS take so long to appear".  On .85's
+	// board they were 6.9 s to the network (a 3 s wait that fired early), 8.0 s of
+	// preparation and 5.95 s of it reading a 7.4 MB SoundFont from the card at
+	// 1.2 MB/s - a figure nobody had until it was written down here.
+	if (Config.bBootTiming && nBootStartMicros != 0)
+	{
+		const u64 nNow = BareMicros ();
+
+		Report ("boot: %llu ms to the network, %llu ms to the first frame,"
+			" %llu ms for the rest of the setup",
+			(unsigned long long) (nNetReadyMicros > nBootStartMicros
+				? (nNetReadyMicros - nBootStartMicros) / 1000 : 0),
+			(unsigned long long) (nNow - nBootStartMicros) / 1000,
+			(unsigned long long) (nNow - nNetReadyMicros) / 1000);
+	}
 
 	// Only reached when the load worked; on the failing path the probe lines
 	// above are the ones that matter.
@@ -1266,12 +1747,29 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 
 			if (nZeroWaitFrames * 2 >= nPacerWindowFrames)
 			{
+				// The wording follows the measurement, and .85b is why.  The .85
+				// board log repeated this line 100 times with "38 us/... (budget
+				// 14286)", and 38 frames against a 14.3 ms budget is not a pacer
+				// that is broken: the emulator is merely not keeping up, so there
+				// is nothing to wait for.  Two different faults, and calling both
+				// of them "the pacer is not working" sends the reader looking for
+				// a bug in code that is doing its job.
+				//
+				//   measured > budget   the machine cannot keep up (cycles, JIT,
+				//                       ClockThrottle) - the pacer is waiting
+				//                       for time that never comes;
+				//   measured < budget   the frames are costing LESS than the
+				//                       budget, so a wait should have happened. THAT
+				//                       is the pacer not working.
+				const char *pWhy = nPerFrame > nFrameMicros
+					? "the machine is not keeping up"
+					: "the pacer is not working";
 				Report ("pace: %llu/%llu frames never waited, %llu us/frame"
-					" (budget %u) - the pacer is not working",
+					" (budget %u) - %s",
 					(unsigned long long) nZeroWaitFrames,
 					(unsigned long long) nPacerWindowFrames,
 					(unsigned long long) nPerFrame,
-					static_cast<unsigned> (nFrameMicros));
+					static_cast<unsigned> (nFrameMicros), pWhy);
 				bPacerComplained = TRUE;
 			}
 			else if (bPacerComplained)

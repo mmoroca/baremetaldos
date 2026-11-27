@@ -49,6 +49,22 @@ static void Expect (bool bCondition, const char *pWhat)
 	}
 }
 
+// --- 0. IPX (.84) -----------------------------------------------------------
+//
+// One assertion and one only: that the port ANSWERS the option.  The failure this
+// prevents is not a wrong value, it is "no answer", because with no answer
+// libretro.cpp writes the core default (false) over dosbox.conf and the setting
+// in the card becomes decoration - the .58 trap, one option along.
+static void TestIpx (void)
+{
+	printf ("ipx\n");
+
+	const char *pIpx = bare_coreopts::Lookup ("ipx");
+	Expect (pIpx != nullptr, "ipx se contesta (sin respuesta, el core lo pisa a false)");
+	Expect (pIpx != nullptr && strcmp (pIpx, "true") == 0,
+		"ipx se contesta \"true\", que es lo que el core compara");
+}
+
 // --- 1. the arithmetic ------------------------------------------------------
 
 static void TestArithmetic (void)
@@ -90,6 +106,79 @@ static void TestArithmetic (void)
 
 	snprintf (Msg, sizeof Msg, "%d is not 386DX class (6075) nor 486DX-33 (12010)", nCycles);
 	Expect (nCycles > 15000, Msg);
+}
+
+// --- 1b. lo que el puerto contesta tiene que estar en la lista del core ------
+//
+// .86's board log: `Current value for core option "ipx" not found.` The core
+// compares the frontend's answer with each of the option's values by string and,
+// on a miss, logs that and applies its own default.  So an answer outside the
+// list is the same as no answer - which is the trap this table exists to avoid.
+// IsAcceptable() is the same comparison on this side.
+static void TestAcceptable (void)
+{
+	printf ("los valores de la tabla estan en las listas del core\n");
+
+	for (unsigned i = 0; i < bare_coreopts::VariableCount; i++)
+	{
+		const char *pName = bare_coreopts::VARIABLES[i].pName;
+		const char *pValue = bare_coreopts::VARIABLES[i].pValue;
+		const char *pAccepted = bare_coreopts::VARIABLES[i].pAccepted;
+
+		char Msg[160];
+		snprintf (Msg, sizeof Msg, "%s = \"%s\" esta en su lista", pName, pValue);
+		Expect (pAccepted != nullptr && bare_coreopts::IsAcceptable (pName, pValue), Msg);
+
+		// And the list itself has to be a list, not one entry that happens to
+		// match: a table where pAccepted == pValue would pass the check above
+		// while asserting nothing.
+		snprintf (Msg, sizeof Msg, "%s: la lista tiene mas de un valor", pName);
+		Expect (pAccepted != nullptr && strchr (pAccepted, '|') != nullptr, Msg);
+	}
+
+	Expect (!bare_coreopts::IsAcceptable ("vga_hz", "OFF"),
+		"vga_hz = \"OFF\" NO es aceptable: el core compara toString(), que para un entero es \"0\"");
+	Expect (!bare_coreopts::IsAcceptable ("ipx", "yes"),
+		"ipx = \"yes\" no es un valor de su lista (true|false)");
+	Expect (bare_coreopts::IsAcceptable ("machine", "anything"),
+		"una clave que no es nuestra no se juzga");
+	Expect (bare_coreopts::IsAcceptable ("cpu_cycles", "9"),
+		"un valor por el borde de la lista si se acepta");
+	Expect (!bare_coreopts::IsAcceptable ("cpu_cycles", "10"),
+		"y uno fuera, no");
+}
+
+// --- 1b. la clave llega con prefijo -----------------------------------------
+//
+// ".88's board log: the port answers `ipx = "true"`, the core's list has it, no
+// line complains - and the applied value is `false`.  The core asks with
+// `dosbox_core_ipx` (CoreOptions.h: `options_map_[short key]`, then
+// `setKey(prefix + short key)`; CoreOptions.cpp asks with `option->key()`), and
+// its own error text prints the short key, which is why the logs only ever
+// mention `ipx`.  These four cases are the whole rule.
+
+static void TestKeyPrefix (void)
+{
+	printf ("la clave del core lleva prefijo dosbox_core_\n");
+
+	Expect (bare_coreopts::Lookup ("dosbox_core_ipx") != nullptr,
+		"Lookup() encuentra ipx cuando la clave llega como dosbox_core_ipx");
+	Expect (bare_coreopts::Lookup ("dosbox_core_ipx") != nullptr
+			&& strcmp (bare_coreopts::Lookup ("dosbox_core_ipx"),
+					bare_coreopts::Lookup ("ipx")) == 0,
+		"y contesta lo mismo que con la clave corta");
+
+	Expect (bare_coreopts::Lookup ("dosbox_core_cpu_cycles_mode") != nullptr,
+		"lo mismo para las de cycles, que son la razon de ser de la tabla");
+
+	Expect (bare_coreopts::IsAcceptable ("dosbox_core_vga_hz", "OFF") == false,
+		"IsAcceptable() tambien ve el prefijo: OFF sigue siendo inaceptable");
+	Expect (bare_coreopts::IsAcceptable ("dosbox_core_ipx", "true"),
+		"e ipx=true se acepta, con prefijo");
+	Expect (bare_coreopts::Lookup ("dosbox_core_not_a_key") == nullptr,
+		"el prefijo no inventa claves");
+	Expect (bare_coreopts::Lookup ("dosbox_cor") == nullptr,
+		"ni un prefijo a medias");
 }
 
 // --- 1c. vga_hz: answered as "0", and that is all ---------------------------
@@ -269,7 +358,10 @@ static void TestFence (void)
 
 int main (int argc, char **argv)
 {
+	TestIpx ();
 	TestArithmetic ();
+	TestAcceptable ();
+	TestKeyPrefix ();
 	TestVgaHz ();
 	TestAgainstCore (argc, argv);
 	TestFence ();

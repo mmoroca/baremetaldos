@@ -27,6 +27,7 @@
 // is written down here rather than hoped for.
 
 #include <cstdio>
+#include <cstring>
 
 // The policy itself, out of src/platform/governor_policy.h: thresholds and one
 // function.  Before .65f this test only covered the level table, and three
@@ -286,6 +287,49 @@ int main (void)
 		// justified, whatever the last frame cost.
 		Expect (governor::Label (true, true, governor::TVerdict::Overrun)[0] == 'i',
 			"idle manda: sin frames no se justifica ningun reloj");
+	}
+
+	{
+		// .85b: governor = fixed.  The pin itself lives in bare_sysinfo.cpp (which
+		// cannot be compiled here: it talks to the mailbox), so what is checked
+		// here is the text rule that keeps it in place - the same approach
+		// check-logpaint uses, and for the same reason: it is a rule about who
+		// decides, not a computation.
+		//
+		// A pinned governor must not judge frames.  If the early return in
+		// BareSysInfoGovernorTick() ever loses `s_bPinned`, a board asked to hold
+		// its clock still would climb anyway, and every timing taken with
+		// governor = fixed would be a timing of an unknown clock.
+		FILE *pFile = fopen ("src/platform/bare_sysinfo.cpp", "r");
+		Expect (pFile != nullptr, "se puede leer src/platform/bare_sysinfo.cpp desde el test");
+
+		bool bTickChecksPin = false;
+		bool bActivityChecksPin = false;
+		if (pFile != nullptr)
+		{
+			char Line[512];
+			while (fgets (Line, sizeof Line, pFile) != nullptr)
+			{
+				if (strstr (Line, "!s_bGovernorReady") != nullptr
+				    && strstr (Line, "s_bPinned") != nullptr)
+				{
+					if (strstr (Line, "s_bInTransition") != nullptr)
+					{
+						bTickChecksPin = true;	// the per-frame judgement
+					}
+					else
+					{
+						bActivityChecksPin = true;	// the idle/busy edge
+					}
+				}
+			}
+			fclose (pFile);
+		}
+
+		Expect (bTickChecksPin,
+			"governor = fixed: el juicio por frame no corre (s_bPinned)");
+		Expect (bActivityChecksPin,
+			"governor = fixed: ni el paso a idle mueve el reloj");
 	}
 
 	printf ("\n");

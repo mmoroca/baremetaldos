@@ -131,9 +131,29 @@ def main():
         sys.stderr.write("una de las dos listas sale vacia: no hay nada que comparar\n")
         sys.exit(2)
 
+    # Files this port compiles that upstream's fake-SDL build does not, with the
+    # reason.  One entry, added in .84 with IPX:
+    #
+    #   src/hardware/ipx.cpp, ipxserver.cpp   upstream compiles these only when
+    #   WITH_IPX=1, and Makefile.libretro sets that only for win/unix/osx - a
+    #   fake-SDL build leaves them out because it would have to link real SDL_net.
+    #   This port has its own SDL_net (src/platform/bare_sdlnet.cpp), so it can
+    #   and does build them.  Without this list the comparison reports them as
+    #   "sobra", which would be wrong in the direction that matters: the check
+    #   exists to notice a file that STOPPED being built.
+    ADDED = {
+        "src/hardware/ipx.cpp":
+            "IPX: WITH_IPX is only set for win/unix/osx upstream because those link"
+            " real SDL_net; here the layer is src/platform/bare_sdlnet.cpp",
+        "src/hardware/ipxserver.cpp": "same as ipx.cpp",
+    }
+
     missing = sorted(theirs - ours - set(EXCEPTIONS))
     obsolete = sorted(set(EXCEPTIONS) - (theirs - ours))
     used = sorted(set(EXCEPTIONS) & (theirs - ours))
+
+    added = sorted(set(ADDED) & (ours - theirs))
+    unused_added = sorted(set(ADDED) - (ours - theirs))
 
     print("  upstream compiles: %d files" % len(theirs))
     print("  compiled here: %d files (%d from dosbox-core, %d original to the port)"
@@ -141,6 +161,9 @@ def main():
     print("  deliberately not compiled: %d" % len(used))
     for name in used:
         print("    %s\n      %s" % (name, EXCEPTIONS[name]))
+    print("  compiled here and not upstream: %d" % len(added))
+    for name in added:
+        print("    %s\n      %s" % (name, ADDED[name]))
 
     for name in missing:
         print("FALTA %s  (upstream lo compila; o lo anades, o va a EXCEPTIONS con"
@@ -149,7 +172,11 @@ def main():
         print("SOBRA en EXCEPTIONS %s  (ya no hay diferencia: borra la entrada)"
               % name)
 
-    if missing or obsolete:
+    for name in unused_added:
+        print("SOBRA en ADDED %s  (ya no lo compilamos, o upstream lo compila:"
+              " borra la entrada)" % name)
+
+    if missing or obsolete or unused_added:
         return 1
     print("  OK: no falta nada y no sobra ninguna excepcion")
     return 0

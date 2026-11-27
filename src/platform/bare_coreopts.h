@@ -126,6 +126,7 @@
 #ifndef BARE_COREOPTS_H
 #define BARE_COREOPTS_H
 
+#include <cstddef>
 #include <cstring>
 
 namespace bare_coreopts
@@ -215,16 +216,96 @@ struct TVariable
 {
 	const char *pName;
 	const char *pValue;
+
+	/// \brief The values the core will accept for this option, as a '|' separated
+	/// list, or nullptr when this port cannot know them.
+	///
+	/// It exists because of one line in .86's board log:
+	///
+	///     Current value for core option "ipx" not found.
+	///
+	/// `retro::CoreOptions::operator[]` looks the frontend's answer up in the
+	/// option's own value list by string comparison, and on a miss it logs that
+	/// and uses its default.  Answering a value the core does not know is worth
+	/// exactly as much as answering nothing - so the answer is checked against
+	/// the core's list here, in the port, before it is given (see
+	/// BareCoreOptionIsAcceptable).
+	const char *pAccepted;
 };
 
 constexpr TVariable VARIABLES[] =
 {
-	{ "cpu_cycles_mode",		"fixed" },
-	{ "cpu_cycles",			"2" },
-	{ "cpu_cycles_multiplier",	"10000" },
-	{ "cpu_cycles_fine",		"4" },
-	{ "cpu_cycles_multiplier_fine",	"1000" },
-	{ "vga_hz",			"0" },   // off: the core uses each mode's own rate
+	{ "cpu_cycles_mode",		"fixed",	"fixed|max|auto" },
+	{ "cpu_cycles",			"2",		"0|1|2|3|4|5|6|7|8|9" },
+	{ "cpu_cycles_multiplier",	"10000",	"100|1000|10000|100000" },
+	{ "cpu_cycles_fine",		"4",		"0|1|2|3|4|5|6|7|8|9" },
+	{ "cpu_cycles_multiplier_fine",	"1000",	"1|10|100|1000|10000" },
+	// "0", and the reason is in CoreOptionValue: the comparison the core makes is
+	// `a.toString() == var_val`, and for an int value toString() is
+	// std::to_string(0) - the *label* ("OFF") is a different field that never
+	// takes part in the comparison.  So "0" is a value the core's list contains
+	// and "OFF" would not be.
+	//
+	// .86's log has three `Current value for core option "vga_hz" not found.`
+	// lines, and this entry was NOT the cause: the same boot has the same line for
+	// 62 other options whose values this port never touches (machine, sbtype,
+	// core, ipx...), which is the frontend's option table being wrong as a whole -
+	// see the value-lifetime note in bare_libretro.cpp.  Changing this answer to
+	// "OFF" would have been a fix in the wrong place; it was tried for one edit
+	// and reverted, and check-coreopts is what caught it.
+	{ "vga_hz",			"0",		"0|50|51|52|53|54|55|56|57|58|59|60|61|62|63|64|65|66|67|68|69|70" },
+
+// IPX.  The option exists only when the core is compiled with C_IPX, and the
+	// port compiles it that way because the layer it needs is
+	// src/platform/bare_sdlnet.cpp.
+	//
+	// **"true", and .85's board log is why.**  This entry was written in .84 with
+	// the reasoning that answering the option is enough.  It is not:
+	//
+	//     C_IPX=1, the option answered "true", `[ipx] ipx=true` in dosbox.conf,
+	//     and the board logged
+	//         Variable ipx::ipx updated to false.
+	//
+	// The reason is in dosbox-core's libretro.cpp, line 875: after loading the
+	// .conf it calls update_dosbox_variable("ipx", "ipx",
+	// core_options[CORE_OPT_IPX].toString()) - and core_options[] is only the
+	// frontend's answer when GET_VARIABLE SUCCEEDS.  If it fails, CoreOptions::
+	// operator[] returns the option's defaultValue(), and THIS OPTION'S DEFAULT
+	// IS FALSE (libretro_core_options.cpp).  So the .conf line was overwritten by
+	// the core's own default, exactly as bare_coreopts.h already describes for
+	// `cpu_cycles` - the same trap, one option along, and the log proved it.
+	//
+	// "true" and not the first value of the core's list ("true" as well, today):
+	// the two agree here, and the port's answer is the one that does not change if
+	// upstream moves its default.
+	{ "ipx",			"true",		"true|false" },
+
+	// log_method = frontend.  Not a setting of this port: it is the answer that
+	// keeps the core talking to this frontend.
+	//
+	// .88's board log found it.  With the option list working (GET_CORE_OPTIONS_
+	// VERSION answered, defaults answered - see bare_libretro.cpp), every option
+	// started resolving, including `log_method`, whose default in the core is
+	// **"frontend"**.  So the core now calls
+	// `update_libretro_log_interface()` -> `use_libretro_log_cb()`, and from
+	// `dosbox_initialiazed` onwards it stops calling this port's log callback:
+	//
+	//     00:00:25.65 core: MIDI: loaded '.../CREATIVE_8MBGM.SF2'
+	//     00:00:25.71 core: RETRO_ENVIRONMENT_GET_VARIABLE failed ...   <- last line
+	//     00:00:25.75 dosbox: core: keyboard callback installed
+	//     00:00:25.78 core: Variable render::aspect updated to true.    <- not ours
+	//
+	// Two lines after the load, the left column changes from "core:" to "dosbox:"
+	// and back.  That is the moment `log_method` is first read, and it is the
+	// moment this port stops hearing the core - which is why `.88`'s log has no
+	// `SF2 ... 930 ms` breakdown for the boot after it, and why a log can end in
+	// the middle of the option list with nothing after it.
+	//
+	// Answered "frontend" for the same reason `vga_hz` is answered "0": it is the
+	// core's own default, so the answer changes nothing except that it comes from
+	// here.  What it *does* guarantee is that the value exists in the option's
+	// list, so the core cannot fall back to a default that fights this port.
+	{ "log_method",		"frontend",	"frontend|stdout/stderr" },
 };
 
 constexpr unsigned VariableCount = sizeof VARIABLES / sizeof VARIABLES[0];
@@ -236,15 +317,103 @@ constexpr unsigned VariableCount = sizeof VARIABLES / sizeof VARIABLES[0];
 /// The value this port answers for one core option, or nullptr when the option
 /// is not ours to answer.
 ///
-/// Deliberately a linear scan over six entries: it runs during startup and is
+/// Deliberately a linear scan over seven entries: it runs during startup and is
 /// then never called again, and a std::map here would be a heap allocation
 /// before newlib's allocator is warm for no benefit.
+// ---------------------------------------------------------------------------
+// The name the core actually asks with
+// ---------------------------------------------------------------------------
+// ".88's board log, and the reason this comment exists:
+//
+//     (no error line at all for ipx)
+//     00:00:25.91 core: Variable ipx::ipx updated to false.
+//
+// The port answers `ipx = "true"`, the core's own option list contains
+// `{ "true", "false" }`, no line says the answer was unmatched - and the value
+// applied is `false`, the core's default.  Read as "the answer arrived and was
+// rejected", that makes no sense.  It was never asked for under that name.
+//
+// dosbox-core indexes its options by the SHORT key and then renames each one:
+//
+//     // libretro/src/libretro_core_options.cpp
+//     CoreOptions core_options {
+//         "dosbox_core_",        <- key_prefix
+//
+//     // libretro/src/CoreOptions.h, in the constructor
+//     options_map_[option.key()] = &option;      // short: "ipx"
+//     option.setKey(key_prefix_ + option.key()); // long:  "dosbox_core_ipx"
+//
+// and asks the frontend with the LONG one:
+//
+//     // libretro/src/CoreOptions.cpp, operator[]
+//     retro_variable var{option->key().c_str(), nullptr};
+//     if (!env_cb_(RETRO_ENVIRONMENT_GET_VARIABLE, &var)) { ... }
+//
+// Its own error message prints the SHORT one (`key`, the argument), which is
+// why every complaint in every log this port has collected says `ipx`,
+// `cpu_cycles_mode`, `log_level` and so on: those strings come from the caller,
+// not from the question.  A frontend that only knows the short names passes every
+// `strcmp` in Lookup(), falls through, and the core quietly applies its default.
+//
+// This is measured on the board, not inferred: `.88` has zero `dosbox_core_`
+// anywhere in it, and zero error lines for any of the options answered here, while
+// `ipx` still came out `false`.  Which of the two spellings a given libretro
+// frontend sees is also not a matter of taste - libretro.h says core options are
+// keyed by the strings the core submits, and the core submits the long ones.
+//
+// ~40 answers follow, so the prefix is stripped in one place rather than
+// duplicated in the table: Lookup() accepts either spelling, so the table stays
+// readable as the core's own key list.
+static const char *StripKeyPrefix (const char *pName)
+{
+	static const char Prefix[] = "dosbox_core_";
+
+	if (pName != nullptr && strncmp (pName, Prefix, sizeof Prefix - 1) == 0)
+	{
+		return pName + sizeof Prefix - 1;
+	}
+
+	return pName;
+}
+
+// ---------------------------------------------------------------------------
+// How to know whether this worked, on the board
+// ---------------------------------------------------------------------------
+// The fix prints nothing of its own: with `ipx = true` the only difference is
+// that the emulated machine has IPX.  So the ways to look at it have to be named,
+// and the weak ones rejected:
+//
+//   * the log line `Variable ipx::ipx updated to false.` will go - but to WHICH
+//     way is not predictable from here.  That line only appears when the value
+//     applied differs from the one in dosbox.conf, and whether they differ is a
+//     string comparison (`compare_dosbox_variable()`), so `.89` will show either
+//     no line for ipx at all (they matched) or `updated to true`.  Both are good
+//     news; **`updated to false` appearing again in `.89` is the real failure.**
+//   * `disabled_dosbox_variables` / `locked_core_options` are not logged, so
+//     nothing can be said about them from a log.
+//   * `IPX: Out of dynamic sockets`, `IPX: Unable to open socket`,
+//     `IPX: SDLNet_UDP_Send` are printed only when something is wrong or when a
+//     game uses IPX, so their absence proves nothing.
+//
+// The check that does not depend on reading the log's silence is in the emulator
+// itself, and it is a single word at the DOS prompt:
+//
+//     ipx.cpp:1096   IPX(Section* configuration) : ... { if (!Get_bool("ipx")) return; ... }
+//     ipx.cpp:1160   PROGRAMS_MakeFile("IPXNET.COM", IPXNET_ProgramStart);
+//
+// The command is created *inside* the module constructor, **after** that early
+// return, so with `ipx = false` there is no `IPXNET.COM` on the DOS drive at all
+// and `IPXNET` answers with DOS's own "bad command"; with the option honoured it
+// prints its help text (ipx.cpp:851-860).  One line typed, no interpretation.
+
 inline const char *Lookup (const char *pName)
 {
 	if (pName == nullptr)
 	{
 		return nullptr;
 	}
+
+	pName = StripKeyPrefix (pName);
 
 	for (unsigned i = 0; i < VariableCount; i++)
 	{
@@ -255,6 +424,70 @@ inline const char *Lookup (const char *pName)
 	}
 
 	return nullptr;
+}
+
+/// \brief Is this value one the core will accept for this key?
+///
+/// The lookup the core itself does (`CoreOptions::operator[]` compares the
+/// frontend's string against each of the option's values) done on this side, so
+/// that the port can notice a wrong answer at the moment it gives it instead of
+/// reading about it in a board log three days later as
+///
+///     Current value for core option "X" not found.
+///
+/// Returns true for a key this table does not own (it is not ours to judge) and
+/// for an entry with no list (nothing is known about it).
+inline bool IsAcceptable (const char *pName, const char *pValue)
+{
+	if (pName == nullptr || pValue == nullptr)
+	{
+		return true;
+	}
+
+	// Same spelling question as Lookup(): the core asks with `dosbox_core_`
+	// in front, and without stripping it here every key would look like "not
+	// ours" and go unchecked - the check quietly doing nothing is worse than
+	// not having it.
+	pName = StripKeyPrefix (pName);
+
+	for (unsigned i = 0; i < VariableCount; i++)
+	{
+		if (strcmp (pName, VARIABLES[i].pName) != 0)
+		{
+			continue;
+		}
+
+		if (VARIABLES[i].pAccepted == nullptr)
+		{
+			return true;
+		}
+
+		const char *pList = VARIABLES[i].pAccepted;
+		const size_t nValue = strlen (pValue);
+
+		while (*pList != '\0')
+		{
+			const char *pEnd = strchr (pList, '|');
+			const size_t nItem = pEnd != nullptr
+					    ? static_cast<size_t> (pEnd - pList) : strlen (pList);
+
+			if (nItem == nValue && strncmp (pList, pValue, nValue) == 0)
+			{
+				return true;
+			}
+
+			if (pEnd == nullptr)
+			{
+				break;
+			}
+
+			pList = pEnd + 1;
+		}
+
+		return false;
+	}
+
+	return true;
 }
 
 /// Total number of emulated cycles per millisecond this port asks the core for.

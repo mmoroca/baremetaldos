@@ -282,6 +282,9 @@ TLevel s_Levels[3] = { { LowHz }, { MidHz }, { DefaultMaxHz } };
 unsigned s_nLevels = 3;
 unsigned s_nLevel = 0;			// index into s_Levels
 boolean s_bGovernorReady = FALSE;	// TRUE once the firmware accepted a change
+// boot.conf: governor = fixed.  Pinned means the level was set once, at boot, and
+// no frame, no idle period and no temperature reading may move it (.85b).
+boolean s_bPinned = FALSE;
 // Starts as TRUE on purpose: the first call with FALSE - "no game is presenting
 // frames" - has to be a *transition*, and it is the one that takes the board
 // from the middle level down to 600 MHz at the DOS prompt.  Starting at FALSE
@@ -551,6 +554,27 @@ void BareSysInfoSetCPUMax (unsigned nMHz)
 	}
 }
 
+void BareSysInfoGovernorPin (boolean bPinned)
+{
+	if (bPinned)
+	{
+		// The top level, once, and the flag that stops every rule below.  A
+		// pin is not "escalate faster": it is the removal of the judgement, so
+		// that a frame time measured from here on is the frame time of a known
+		// clock.
+		s_bPinned = TRUE;
+
+		if (s_bGovernorReady && s_nLevels > 0)
+		{
+			SetLevel (s_nLevels - 1);
+		}
+	}
+	else
+	{
+		s_bPinned = FALSE;
+	}
+}
+
 void BareSysInfoSetPerformance (void)
 {
 	BuildLevels ();
@@ -628,7 +652,7 @@ void BareSysInfoSetPerformance (void)
 
 void BareSysInfoSetCLIActivity (boolean bActive)
 {
-	if (!s_bGovernorReady || bActive == s_bCLIActive)
+	if (!s_bGovernorReady || s_bPinned || bActive == s_bCLIActive)
 	{
 		return;
 	}
@@ -730,7 +754,7 @@ const char *BareSysInfoGovernorState (void)
 void BareSysInfoGovernorTick (unsigned nFrameMicros, unsigned nBudgetMicros,
 			      boolean bFrameChanged)
 {
-	if (!s_bGovernorReady || s_bInTransition)
+	if (!s_bGovernorReady || s_bInTransition || s_bPinned)
 	{
 		return;
 	}

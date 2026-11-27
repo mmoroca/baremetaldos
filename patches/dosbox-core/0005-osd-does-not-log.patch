@@ -1,0 +1,172 @@
+diff --git a/libretro/src/libretro_message.cpp b/libretro/src/libretro_message.cpp
+index 4a9223d..042d250 100644
+--- a/libretro/src/libretro_message.cpp
++++ b/libretro/src/libretro_message.cpp
+@@ -45,6 +45,47 @@ void showOsdImpl(
+ 
+ } // namespace retro::internal
+ 
++namespace retro {
++
++void showOsdQuiet(
++    const std::string& msg, const retro_message_type msg_type,
++    const std::chrono::milliseconds duration, const int priority,
++    const retro_log_level log_level) noexcept
++{
++    showOsdQuiet(msg.c_str(), msg_type, duration, priority, log_level);
++}
++
++// The whole of showOsdImpl() minus the call to retro::log().  The frontend is
++// still told; the log line was already written by the caller.
++void showOsdQuiet(
++    const char *const msg, const retro_message_type msg_type,
++    const std::chrono::milliseconds duration, const int priority,
++    const retro_log_level log_level) noexcept
++{
++    using namespace std::chrono;
++
++    if (msg_api_version < 1) {
++        const float fps = render.src.fps > 1 ? render.src.fps : 60;
++        const unsigned int duration_frames = fps * duration.count() / 1000.0f;
++        retro_message handle{msg, duration_frames};
++        msg_env_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &handle);
++        return;
++    }
++
++    retro_message_ext msg_ext{
++        msg,
++        static_cast<unsigned int>(duration.count()),
++        static_cast<unsigned int>(priority),
++        log_level,
++        RETRO_MESSAGE_TARGET_OSD,
++        msg_type,
++        -1,
++    };
++    msg_env_cb(RETRO_ENVIRONMENT_SET_MESSAGE_EXT, &msg_ext);
++}
++
++} // namespace retro
++
+ namespace retro {
+ void setMessageEnvCb(retro_environment_t cb)
+ {
+diff --git a/libretro/src/libretro_message.h b/libretro/src/libretro_message.h
+index cce181c..2dd7cf9 100644
+--- a/libretro/src/libretro_message.h
++++ b/libretro/src/libretro_message.h
+@@ -25,6 +25,7 @@ using namespace std::chrono_literals;
+ 
+ void setMessageEnvCb(retro_environment_t cb);
+ 
++
+ inline void showOsdInfo(
+     const std::string& msg, const retro_message_type msg_type,
+     const std::chrono::milliseconds duration = 2s, const int priority = 50) noexcept
+@@ -67,6 +68,36 @@ inline void showOsdError(
+     internal::showOsdImpl(msg, duration, priority, RETRO_LOG_ERROR, msg_type);
+ }
+ 
++// BM-DOS: the OSD and the log are two different things, and this is where they
++// were being confused.  showOsdInfo() answers "put this on the screen"; its
++// callers in cpu.cpp and drives.cpp also print the same sentence with LOG_MSG
++// (which reaches the log as "dosbox: <text>"), so every Ctrl+F11 wrote it twice -
++// 5 ms apart, once with the prefix and once without, in the .85 boot log.  The
++// duplication is in the callers, not in this header: they log, and then they ask
++// for the OSD.
++//
++// showOsdQuiet() is the same call without the log write.  For a viewer that
++// keeps a log of its own - this port's, written by DOSBox itself - the OSD is
++// the whole of what was missing, and the message has already been logged by the
++// code that decided it.
++//
++// Named *Quiet, and not a change to showOsdInfo() itself, because there are
++// exactly five call sites in the pinned tree and each one is a decision: four
++// DOSBox keys that already announce themselves with LOG_MSG, and the disk swap,
++// whose LOG_MSG sits in the #else branch of the same #ifdef.
++// Two overloads, not one: every call site in cpu.cpp and drives.cpp passes the
++// result of fmt::format(), which is a std::string, and upstream's showOsdInfo
++// has the same pair for the same reason.  A single `const char*` overload looks
++// right and does not compile at the call sites - which is how this was found:
++// libretro_message.cpp alone compiles happily either way.
++void showOsdQuiet(
++    const std::string& msg, retro_message_type msg_type,
++    std::chrono::milliseconds duration = 2s, int priority = 50,
++    retro_log_level log_level = RETRO_LOG_INFO) noexcept;
++void showOsdQuiet(
++    const char* msg, retro_message_type msg_type, std::chrono::milliseconds duration,
++    int priority, retro_log_level log_level) noexcept;
++
+ } // namespace retro
+ 
+ /*
+diff --git a/src/cpu/cpu.cpp b/src/cpu/cpu.cpp
+index 5aebdfa..19c3ded 100644
+--- a/src/cpu/cpu.cpp
++++ b/src/cpu/cpu.cpp
+@@ -2109,7 +2109,7 @@ void CPU_CycleIncrease(bool pressed) {
+ 		LOG_MSG("CPU speed: max %d percent.",CPU_CyclePercUsed);
+ 		GFX_SetTitle(CPU_CyclePercUsed,-1,false);
+ #ifdef __LIBRETRO__
+-		retro::showOsdInfo(
++		retro::showOsdQuiet(
+ 			fmt::format("CPU speed: max {} percent.", CPU_CyclePercUsed),
+ 			RETRO_MESSAGE_TYPE_STATUS);
+ #endif
+@@ -2129,7 +2129,7 @@ void CPU_CycleIncrease(bool pressed) {
+ 			LOG_MSG("CPU speed: fixed %d cycles.",CPU_CycleMax);
+ 		GFX_SetTitle(CPU_CycleMax,-1,false);
+ #ifdef __LIBRETRO__
+-		retro::showOsdInfo(
++		retro::showOsdQuiet(
+ 			fmt::format("CPU speed: fixed {} cycles.", CPU_CycleMax), RETRO_MESSAGE_TYPE_STATUS);
+ #endif
+ 	}
+@@ -2149,7 +2149,7 @@ void CPU_CycleDecrease(bool pressed) {
+ 			LOG_MSG("CPU speed: max %d percent.",CPU_CyclePercUsed);
+ 		GFX_SetTitle(CPU_CyclePercUsed,-1,false);
+ #ifdef __LIBRETRO__
+-		retro::showOsdInfo(
++		retro::showOsdQuiet(
+ 			fmt::format("CPU speed: max {} percent.", CPU_CyclePercUsed),
+ 			RETRO_MESSAGE_TYPE_STATUS);
+ #endif
+@@ -2164,7 +2164,7 @@ void CPU_CycleDecrease(bool pressed) {
+ 		LOG_MSG("CPU speed: fixed %d cycles.",CPU_CycleMax);
+ 		GFX_SetTitle(CPU_CycleMax,-1,false);
+ #ifdef __LIBRETRO__
+-		retro::showOsdInfo(
++		retro::showOsdQuiet(
+ 			fmt::format("CPU speed: fixed {} cycles.", CPU_CycleMax), RETRO_MESSAGE_TYPE_STATUS);
+ #endif
+ 	}
+diff --git a/src/dos/drives.cpp b/src/dos/drives.cpp
+index 7228d9f..b03f5c0 100644
+--- a/src/dos/drives.cpp
++++ b/src/dos/drives.cpp
+@@ -195,16 +195,22 @@ void DriveManager::CycleDisks(int drive, bool notify) {
+ 		strcpy(newDisk->curdir, oldDisk->curdir);
+ 		newDisk->Activate();
+ 		Drives[drive] = newDisk;
++		// BM-DOS: the log and the OSD are two calls, not one.  It used to be an
++		// #ifdef with LOG_MSG in one arm and showOsdInfo() in the other, and
++		// showOsdInfo() logs - so the libretro build logged this by accident, as a
++		// side effect of wanting it on the screen.  Now that the OSD no longer
++		// logs, the log line has to be asked for, or the disk swap would go
++		// unrecorded.  Same shape as CPU_CycleIncrease() next door.
++		if (notify) {
++			LOG_MSG("Drive %c: disk %d of %d now active", 'A'+drive, currentDisk+1, numDisks);
+ #ifdef __LIBRETRO__
+-		if (notify)
+-			retro::showOsdInfo(
++			retro::showOsdQuiet(
+ 				fmt::format(
+ 					"Drive {}: disk {} of {} now active", static_cast<char>('A' + drive),
+ 					currentDisk + 1, numDisks),
+ 				RETRO_MESSAGE_TYPE_STATUS);
+-#else
+-		if (notify) LOG_MSG("Drive %c: disk %d of %d now active", 'A'+drive, currentDisk+1, numDisks);
+ #endif
++		}
+ 	}
+ }
+ 

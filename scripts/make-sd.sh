@@ -236,6 +236,32 @@ for f in "$FIRMWARE_SRC"/*.dtb; do
 	[ -f "$f" ] && cp "$f" "$STAGE/"
 done
 
+# WLAN firmware: the Broadcom/Cypress blob the chip boots from.  Circle's driver
+# does not have it compiled in, and it is not part of Circle's boot files: it
+# opens "<partition>/firmware/<name>" by name (addon/wlan/firmware).
+# Without it the card still boots and still has Ethernet, but the log says
+#   wlan: File: SD:/firmware/brcmfmac43455-sdio.bin
+#   wlan: File does not exist
+# and the port falls back to Ethernet.  So: copy it if it is there, say so
+# loudly if it is not, and never fail the card for it.  Downloaded with:
+#   make -C third_party/circle-stdlib/libs/circle/addon/wlan/firmware
+# One card for every board: copy the whole set, not the files for the board in
+# front of you.  It is ~2.8 MB, the names cannot collide (each chip revision has
+# its own), and Circle opens exactly one of them and ignores the rest.  A card
+# that only holds the 43456 boots perfectly on a Pi 400 and shows
+# "File does not exist" on a Pi 4 B (which asks for the 43455) - the card is
+# meant to be interchangeable, so it carries them all.
+WLAN_FIRMWARE="$REPO_ROOT/../entrega/firmware"
+if [ -d "$WLAN_FIRMWARE" ]; then
+	mkdir -p "$STAGE/firmware"
+	for f in "$WLAN_FIRMWARE"/*; do
+		[ -f "$f" ] && cp "$f" "$STAGE/firmware/"
+	done
+	say "WLAN firmware copied ($(ls "$WLAN_FIRMWARE" | wc -l) files, $(du -sk "$WLAN_FIRMWARE" | cut -f1) KB): every chip revision this side of a Pi 5"
+else
+	echo "  WLAN firmware not bundled ($WLAN_FIRMWARE missing): WLAN will not start, Ethernet only"
+fi
+
 # The Pi 5 needs one overlay in a subdirectory.
 if [ -f "$FIRMWARE_SRC/bcm2712d0.dtbo" ]; then
 	mkdir -p "$STAGE/overlays"
@@ -253,6 +279,11 @@ BM-DOS - tarjeta SD
                       En DOS aparece como C:   (MOUNT C /dos)
 /dosbox/saves/        Guardados y el disco de superposicion (overlay).
 /dosbox/system/       ROMs/soundfonts opcionales.
+/firmware/            Firmware del chip WLAN (brcmfmac*), de todas las
+                      revisiones de chip: la misma tarjeta vale para toda la
+                      familia.  Sin el, la placa arranca igual pero solo con
+                      Ethernet, y el log dice "wlan: File does not exist".
+/wpa_supplicant.conf  Opcional.  Red WiFi.  Si esta, se intenta WLAN primero.
 
 Arranque: el emulador entra directamente en DOS y ejecuta el [autoexec] de
 dosbox.conf.  Si quieres arrancar un juego automatico, descomenta las lineas

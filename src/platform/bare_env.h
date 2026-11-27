@@ -362,6 +362,16 @@ const char *BareSysInfoGovernorState (void);
 /// \brief Cap the top governor level, from boot.conf (0 = no cap).
 void BareSysInfoSetCPUMax (unsigned nMHz);
 
+/// \brief Pin the governor to its top level, or let it decide (boot.conf: governor).
+///
+/// Call after BareSysInfoSetCPUMax().  `fixed` asks the firmware for the highest
+/// level the range allows and then stops judging frames: no escalation, no step
+/// down, no temperature veto acting on the level.  That is the state a clock has
+/// to be in before any timing on this board can be compared - see the note in
+/// boot_config.h and the .85 log, where the machine ran 38 fps with a three-level
+/// governor that had every reason to be at the top already.
+void BareSysInfoGovernorPin (boolean bPinned);
+
 /// \brief Feed the governor the duration of one emulated frame and its budget.
 ///\t   Called once per frame from the frame loop; it decides on its own
 ///\t   schedule whether to change the ARM clock rate.
@@ -421,6 +431,44 @@ void BareLogSetDisplayLevel (unsigned nLevel);
 
 /// \return FALSE when boot.conf asked for a quiet or silent boot.
 boolean BareLogDisplayEnabled (void);
+
+// ---------------------------------------------------------------------------
+// The boot log, in a file as well as on the screen - .85
+// ---------------------------------------------------------------------------
+//
+// Why: the screen is where a log is *seen* and the wrong place to keep one.  A
+// line on a screen cannot be grepped, cannot be pasted into a report, and is gone
+// at the next reset, and until .85 the only copy that survived was on a USB-TTL
+// cable on the serial pins.  The first IPX test must not need a cable, because
+// then one unknown becomes two.
+//
+// It is not a second log.  CLogger's target becomes a device of the port that
+// paints the line (as since .68) *and* hands it to the file: one line, produced
+// once.  See bare_logtee.h for the buffering policy and why it is buffered.
+//
+// Called by the kernel right after the card is mounted and boot_log has been read,
+// because both decide where this goes and whether it goes at all:
+//
+//   log_file = off      -> no file, screen only (the .68 behaviour)
+//   log_file = SD:/...  -> that path, truncated at every boot
+//
+// A file that cannot be opened is not an error: the boot goes on with the screen,
+// and one line says so.
+void BareLogOpen (const char *pPath);
+
+/// \brief Write what is pending to the file and close it.  Called on the way out
+///        (Ctrl+F9, exit), never in the frame loop.
+void BareLogClose (void);
+
+/// \return TRUE once CLogger's target is the port's own (BareLogOpen ran and
+///         installed it, whether or not the file could be opened).
+///
+/// The kernel and BareLog() have to know, for one reason: once the target is
+/// installed it paints every line, so painting it again would be the same
+/// sentence twice on the screen.  It is not a detail of the file - it is the
+/// difference between one boot log and a stuttering one.
+boolean BareLogOwnsPainting (void);
+
 
 /// \brief Measure the counter BareMicros() divides by.  Call once, early.
 ///

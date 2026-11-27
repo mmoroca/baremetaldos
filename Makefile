@@ -38,8 +38,8 @@
 # Version stamp.  Printed by "make check" and "make version" so that a support
 # conversation can start with "which snapshot are you running?" instead of
 # guessing.  Bump it whenever the build system changes.
-PROJECT_SNAPSHOT ?= 2026-11-11.82
-PROJECT_SNAPSHOT_DATE ?= 2026-11-11
+PROJECT_SNAPSHOT ?= 2026-11-13.91
+PROJECT_SNAPSHOT_DATE ?= 2026-11-13
 
 # Raspberry Pi model: 3, 4 or 5.  4 is the default because it is the sweet
 # spot for this emulator (AArch64, fast enough for the interpreter core).
@@ -228,7 +228,10 @@ DOSBOX_INCLUDES = \
 #   __LIBRETRO__     selects the libretro platform layer inside DOSBox
 #   C_TARGETCPU      picks the CPU engine; we start with the interpreter
 #   FMT_HEADER_ONLY  fmt is header-only in the port (no separate .cc to build)
-#   C_IPX=0          no IPX: it wants BSD sockets / SDL_net
+#   C_IPX=1          IPX on: it wants BSD sockets / SDL_net, and both are
+#                    src/platform/bare_sdlnet.cpp (see that file).  SDL_net.h,
+#                    the header the core includes, is src/dosbox-stub/SDL_net.h
+#                    and does nothing but point at the layer.
 #   C_MODEM=0        no host modem
 #   C_HAVE_MPROTECT  must NOT be defined: no mprotect before the JIT milestone
 #
@@ -246,7 +249,7 @@ DOSBOX_INCLUDES = \
 DOSBOX_DEFINES := \
 	-D__LIBRETRO__ \
 	-DWITH_FAKE_SDL \
-	-DC_IPX=0 \
+	-DC_IPX=1 \
 	-DC_MODEM=0 \
 	-DFMT_HEADER_ONLY \
 	-DGIT_VERSION=\"baremetal\" \
@@ -551,7 +554,10 @@ endif
 # and this is the one line that changes it.
 DOSBOX_DEFINES += $(DOSBOX_DYNAREC_DEFINE)
 
-APP_DEFINES = -DDOSBOX_SNAPSHOT=\"$(PROJECT_SNAPSHOT)\" $(BARE_AUDIO_DEVICE_DEFINE)
+# BARE_LOG_BUILD is the same string and exists because the log file says it: a
+# log that cannot be matched to a build is a log about nothing (bare_time.cpp).
+APP_DEFINES = -DDOSBOX_SNAPSHOT=\"$(PROJECT_SNAPSHOT)\" \
+	-DBARE_LOG_BUILD=\"$(PROJECT_SNAPSHOT)\" $(BARE_AUDIO_DEVICE_DEFINE)
 
 CXXFLAGS_APP = $(CPPFLAGS) -std=gnu++23 $(APP_INCLUDES) $(APP_DEFINES) $(APP_WARNINGS)
 
@@ -572,6 +578,9 @@ APP_SRCS := \
 	src/platform/bare_fs.cpp \
 	src/platform/bare_freespace.cpp \
 	src/platform/bare_sysinfo.cpp \
+	src/platform/bare_net.cpp \
+	src/platform/bare_sdlnet.cpp \
+	src/platform/bare_logtee.cpp \
 	src/platform/bare_dynarec.cpp \
 	src/dosbox-stub/midi_stub.cpp \
 	src/dosbox-stub/posix_stubs.cpp
@@ -663,6 +672,8 @@ DOSBOX_CORE_SRCS := \
 	$(DOSBOX_DIR)/src/hardware/gus.cpp \
 	$(DOSBOX_DIR)/src/hardware/hardware.cpp \
 	$(DOSBOX_DIR)/src/hardware/iohandler.cpp \
+	$(DOSBOX_DIR)/src/hardware/ipx.cpp \
+	$(DOSBOX_DIR)/src/hardware/ipxserver.cpp \
 	$(DOSBOX_DIR)/src/hardware/joystick.cpp \
 	$(DOSBOX_DIR)/src/hardware/keyboard.cpp \
 	$(DOSBOX_DIR)/src/hardware/mame/fmopl.cpp \
@@ -775,8 +786,11 @@ LIBRETRO_COMMON_SRCS := \
 #                               variable to 0 and this file is built instead.
 #   src/hardware/voodoo*.cpp  - OpenGL.  Not a define on our side: WITH_VOODOO=0,
 #                               which is what upstream's parser script uses too.
-#   src/hardware/ipx*.cpp     - C_IPX=0, no sockets.  Upstream does not build
-#                               them in a fakesdl build either.
+#   (src/hardware/ipx*.cpp are NOT here any more: .84 builds them.  The reason
+#    they were left out was C_IPX=0, i.e. "no SDL_net", and the port now has a
+#    layer for the eleven functions they call.  main_circle's fake-SDL build of
+#    upstream does not build them either - it links real SDL_net - which is why
+#    this needed a layer and not a flag.)
 #   src/dos/cdrom_aspi_win32.cpp, cdrom_ioctl_win32.cpp
 #                             - the entire body is inside #if defined(WIN32);
 #                               the objects are empty.  Left out.
@@ -977,7 +991,35 @@ $(foreach src,$(DOSBOX_C_SRCS) $(LIBRETRO_COMMON_SRCS),$(eval $(call DOSBOX_C_OB
 # lib/sound is built by Circle's own makeall ("cd sound"), it is simply missing
 # from the variable.  Appended at the end for readability: Rules.mk wraps all of
 # $(LIBS) in --start-group/--end-group, so link order does not matter here.
-LIBS := $(CIRCLE_STDLIB_LIBS) $(CIRCLEHOME)/lib/sound/libsound.a
+#
+# .83: the same story for the two WLAN libraries, and this one was found by the
+# linker on the board, not by reading:
+#
+#     undefined reference to `CBcm4343Device::Initialize()'
+#     undefined reference to `CWPASupplicant::Initialize()'
+#     undefined reference to `CBcm4343Device::~CBcm4343Device()'
+#
+# They are needed from the moment CKernel inherits from CStdlibAppNetwork,
+# because that class has a CBcm4343Device and a CWPASupplicant member *whether or
+# not the board has WLAN*: the constructor runs, the destructor runs, and
+# InitializeNoWaitForActivate() calls Initialize() on both when the device type is
+# WLAN.  Nothing in $(CIRCLE_STDLIB_LIBS) mentions them.  Both archives are built
+# by Circle's setup on purpose - circle-stdlib's Makefile builds addon/wlan and
+# the wpa_supplicant inside it:
+#
+#     +cd libs/circle/addon/wlan && EXTRAINCLUDE="..." ./makeall --nosample
+#     addon/wlan/hostap/wpa_supplicant/Makefile.circle  ->  libwpa_supplicant.a
+#
+# and addon/wlan/Makefile -> libwlan.a.  In the same order and shape as the
+# hello_wlan sample, which is the only place upstream shows the pair:
+#
+#     LIBS = .../wpa_supplicant/libwpa_supplicant.a .../wlan/libwlan.a ...
+#
+# Order does not matter here (--start-group), and the firmware files
+# (/firmware/brcmfmac*.bin) are still a card-side concern, not a link one.
+LIBS := $(CIRCLE_STDLIB_LIBS) $(CIRCLEHOME)/lib/sound/libsound.a \
+	$(CIRCLEHOME)/addon/wlan/libwlan.a \
+	$(CIRCLEHOME)/addon/wlan/hostap/wpa_supplicant/libwpa_supplicant.a
 
 # ---------------------------------------------------------------------------
 # Overriding a libgloss stub that returns ENOSYS
@@ -1197,6 +1239,109 @@ check-bootconf:
 		-o build/bootconf_test scripts/hostcheck/bootconf_test.cpp
 	@cd build/bootconf && ../bootconf_test
 
+# .83: la red, en la parte que se puede probar sin red.
+#
+# Lo que comprueba: que wpa_supplicant.conf en la tarjeta elige WLAN y su
+# ausencia elige Ethernet; que sin ip= se pasa un puntero NULO (que es como
+# Circle dice "usa DHCP", y no un 0.0.0.0 disfrazado); que la direccion, la
+# mascara y la puerta llegan byte a byte; y que la linea de log dice lo que hay
+# en los tres estados.  Lo que NO comprueba: que Circle acepte esos valores -
+# eso es la compilacion cruzada y el primer arranque, y ningun test del host
+# puede verlo.
+# .83d: la regla que el enlace de la placa descubrio por nosotros.
+#
+# `check-kernel` compila cada fichero con -c, de uno en uno, y por eso no puede
+# ver una definicion duplicada: eso solo existe al enlazar.  Este target lee las
+# cabeceras de src/ y exige que toda funcion definida en una sea
+# static/inline/constexpr.  Es lo que habria cazado en dos segundos el
+# "multiple definition of `Trim(char*)'" que costo una compilacion cruzada.
+check-includes:
+	@sh scripts/hostcheck/check-includes.sh
+
+# .83e: el techo de tamano de kernel.o, por el arranque que se quedo en la pantalla
+# de colores.  Un tamano no dice nada del comportamiento (la causa de aquello fue
+# un segundo CScheduler, que no mueve este numero), pero impide que un crecimiento
+# de verdad se esconda dentro de "ya no arranca".
+check-kernel-size:
+	@sh scripts/hostcheck/check-kernel-size.sh
+
+# .83f: el doble arranque de la red, que la Pi 400 pago dos veces (una por no
+# poder aplicar ip=, otra por 'assertion failed: !m_bInterruptConnected' en
+# bcm54213.cpp).  Mira el codigo de kernel.cpp, no los comentarios:
+#   - arranca con CStdlibAppStdio::Initialize()  (sin red)
+#   - no usa InitializeNoWaitForActivate()       (que arranca la red)
+#   - mNet.Initialize() aparece exactamente una vez
+check-init-order:
+	@sh scripts/hostcheck/check-init-order.sh
+
+check-net:
+	@mkdir -p build/net
+	@sh scripts/hostcheck/setup.sh > /dev/null
+	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow \
+		-I $(CURDIR)/src -I scripts/hostcheck \
+		-o build/net_test scripts/hostcheck/net_test.cpp
+	@cd build/net && ../net_test
+
+# IPX: the SDL_net layer, on the host, with a network that is only a queue.
+#
+# .84 adds this target for the same reason .58 added check-coreopts: the layer is
+# the piece of the IPX work that does NOT need a board, so needing a board for it
+# would be a choice, not a limitation.  It compiles src/platform/bare_sdlnet.cpp
+# against the stand-in sockets in scripts/hostcheck/net_fake.cpp and moves packets
+# between two of them: what goes out, to whom, and what a receive reports as the
+# sender - which is what the tunnel puts into the emulated IPX node id.
+#
+# When the pinned DOSBox tree is present it also compiles the REAL ipx.cpp and
+# ipxserver.cpp with C_IPX=1 against this layer, which is the half of the risk a
+# unit test cannot cover: that the twelve functions are the twelve functions the
+# core calls.  Without the tree it says so and skips that half - it does not
+# pretend to have run it.
+#
+# And the target FAILS in that case (exit 3, "OMITIDO"), on purpose.  .85 made it
+# swallow the 3 so that a clean checkout looked green, and .85b put it back: a
+# missing third_party/dosbox-core is a checkout that has not run `make fetch`, and
+# the half of this check that matters most (the real ipx.cpp compiling against the
+# layer) is then not run at all.  Saying "OK" would be the false green this project
+# keeps paying for.  `make check-host` therefore needs the tree as well.
+.PHONY: check-sdlnet
+# Who paints a log line, once there is a file as well as a screen (.85).  A text
+# check because it is a rule about who does what: with a log file open CLogger's
+# target paints every line, so Report() and BareLog() must stop painting theirs.
+check-logpaint:
+	@sh scripts/hostcheck/check-logpaint.sh
+
+# The log file, on the host.  Two sinks and a flush policy are the sort of thing
+# that looks obviously right and loses the last line of a boot in the field; time
+# is a parameter here, so the two-second edge is a case and not a sleep.
+check-logtee:
+	@mkdir -p build/logtee
+	@$(HOST_CXX) -std=gnu++17 -O0 -Wall -Wextra -Wpedantic -Wshadow -Werror \
+		-I $(CURDIR)/src/platform -I scripts/hostcheck \
+		-o build/logtee_test \
+		scripts/hostcheck/logtee_test.cpp src/platform/bare_logtee.cpp
+	@cd build && ./logtee_test
+
+# .89: el gate de la red del arranque.  El bucle de espera del arranque pregunta
+# `mNet.GetNetDeviceLayer()->IsRunning()`, y en WLAN eso depende de tres funciones
+# de Circle que nadie puede ejecutar aqui.  Son cortas y se modelan tal cual
+# (netgate_test.cpp cita fichero y linea de cada una), y modelarlas convierte
+# "arrancalo y mira" en una comprobacion.
+check-netgate:
+	@mkdir -p build
+	@$(HOST_CXX) -std=gnu++17 -O0 -Wall -Wextra -Wpedantic -Wshadow -Werror \
+		-o build/netgate_test scripts/hostcheck/netgate_test.cpp
+	@cd build && ./netgate_test
+
+check-sdlnet:
+	@mkdir -p build/sdlnet
+	@$(HOST_CXX) -std=gnu++17 -O0 -Wall -Wextra -Wpedantic -Wshadow -Werror \
+		-I scripts/hostcheck -I $(CURDIR)/src/platform \
+		-o build/sdlnet_test \
+		scripts/hostcheck/sdlnet_test.cpp scripts/hostcheck/net_fake.cpp \
+		src/platform/bare_sdlnet.cpp
+	@cd build/sdlnet && ../sdlnet_test
+	@DOSBOX_DIR="$(DOSBOX_DIR)" sh scripts/hostcheck/check-sdlnet-core.sh
+
 # kernel.cpp, on the host, against a stand-in for circle-stdlib.  It is the one
 # file of ours that neither the real build (no toolchain here) nor check-platform
 # (which covers src/platform) looks at, and the .54 round paid for that: a free
@@ -1276,6 +1421,42 @@ endif
 # the mailbox taken out; see the header of the test for what keeps the copy
 # honest.
 .PHONY: check-governor
+# The core's two log rules, as functions (see scripts/hostcheck/corelines_test.cpp).
+# They exist because the .85 board log had 212 empty lines out of 551 and printed
+# every OSD message twice, and neither symptom said which layer was doing it.
+# The dependency rule itself, and the callability of every host script: read out
+# of this Makefile (scripts/hostcheck/check-hostdeps.sh).  It exists because
+# .85b believed -MMD was missing from the port's own compile rules and it was
+# already there; the question is cheap to answer and was being answered from
+# memory.
+check-hostdeps:
+	@sh scripts/hostcheck/check-hostdeps.sh
+
+# Why the port copies the strings the core hands over, and why "first value" is
+# not "default value" (scripts/hostcheck/optionlifetime_test.cpp).  It reproduces
+# the core's data model, not ours: what it protects is a copy that looks
+# redundant and is not.
+# Every core command has its own arm in the frontend's switch
+# (scripts/hostcheck/envcases_test.cpp).  A command falling into a neighbouring arm
+# is what turned one display flag per option into sixty-three "not found" lines.
+check-envcases:
+	@mkdir -p build
+	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow \
+		-o build/envcases_test scripts/hostcheck/envcases_test.cpp
+	@build/envcases_test
+
+check-optionlifetime:
+	@mkdir -p build
+	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow \
+		-o build/optionlifetime_test scripts/hostcheck/optionlifetime_test.cpp
+	@build/optionlifetime_test
+
+check-corelines:
+	@mkdir -p build
+	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow \
+		-o build/corelines_test scripts/hostcheck/corelines_test.cpp
+	@build/corelines_test
+
 check-governor:
 	@mkdir -p build
 	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow \
@@ -1349,6 +1530,10 @@ check-coreopts:
 		-I$(CURDIR)/src/platform \
 		-o build/coreopts_test scripts/hostcheck/coreopts_test.cpp
 	@build/coreopts_test $(COREOPTS_HDR)
+	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow -Werror \
+		-I$(CURDIR)/src/platform \
+		-o build/coreopts_resolve_test scripts/hostcheck/coreopts_resolve_test.cpp
+	@build/coreopts_resolve_test
 
 # When this port is allowed to talk to the core about its game port, and where
 # the call sits in bare_libretro.cpp.  .61 put it before retro_load_game() and
@@ -1378,9 +1563,9 @@ check-dynarec-hook:
 # Everything that can be checked without the ARM toolchain, in the order that
 # makes failure cheapest to read: the contract, then our kernel, then the
 # config parser.  This is the target to run before a cross build.
-check-host: check-platform check-kernel check-bootconf check-scaling check-dynarec \
+check-host: check-includes check-hostdeps check-core-patch check-kernel-size check-init-order check-platform check-kernel check-bootconf check-net check-netgate check-sdlnet check-logtee check-logpaint check-scaling check-dynarec \
             check-coreopts check-status check-sf2reader check-resample check-storage \
-            check-governor check-portorder check-dynarec-hook
+            check-governor check-portorder check-corelines check-optionlifetime check-envcases check-dynarec-hook
 print-srcs:
 	@echo $(ALL_SRCS)
 
@@ -1425,12 +1610,23 @@ print-dosbox-includes:
 # it.  What the host does need from Circle (circle/logger.h, circle/types.h,
 # fatfs/ff.h) are the stand-ins in scripts/hostcheck, added by the check itself
 # with -idirafter.
+# The test for "this path is inside DOSBox" is $(DOSBOX_DIR), not the literal
+# string /dosbox-core/: the tree can be checked out anywhere (the release script
+# puts it under third_party/, a check can point DOSBOX_DIR at a scratch clone),
+# and a filter on the directory NAME silently dropped every include the day
+# somebody moved it.  Found that way, with DOSBOX_DIR=/tmp/dbc.
 HOST_INCLUDES := $(strip $(foreach f,$(DOSBOX_INCLUDES),\
-	$(if $(or $(findstring /dosbox-core/,$(f)),$(findstring $(CURDIR)/src/,$(f))),$(f))))
+	$(if $(or $(findstring $(DOSBOX_DIR)/,$(f)),$(findstring $(CURDIR)/src/,$(f))),$(f))))
 
 .PHONY: print-host-includes
 print-host-includes:
 	@printf '%s\n' "$(subst $(space),\\ ,$(HOST_INCLUDES))"
+
+# The defines for DOSBox's own sources, one per line, so that a check can compile
+# a core file with exactly the flags of the real build (check-sdlnet-core does).
+.PHONY: print-dosbox-defines
+print-dosbox-defines:
+	@printf '%s\n' "$(DOSBOX_DEFINES)"
 
 # The same list, for DOSBox-core's own build (libretro/Makefile.common expanded
 # by make with the flags upstream uses for a fake-SDL build).  make check-sources
@@ -1567,6 +1763,36 @@ core-patch:
 		git -C $$d apply "$$p" || exit 1; \
 		echo "  patched dosbox-core: $$(basename $$p)"; \
 	done
+
+# The five lines above run on every build, and they were wrong in a way that only
+# a board log could show.  core-patch reads $(DOSBOX_DIR), applies the patches to
+# whatever state it finds - "git checkout -- ." first, so it never stacks - and
+# then its own $(DOSBOX_DIR) argument is the only one that matters.  A caller that
+# passes DOSBOX_DIR on the command line ("make DOSBOX_DIR=..."), or through the
+# environment, was fine.
+#
+# What this target adds is the assumption being checked: that the tree the build
+# will use is the tree the patches were applied to.  Same thing core-patch uses,
+# nothing more.
+#
+# And it was still wrong in .85c, in the way these things are: it compared the
+# tree against the patches and did nothing about the tree.  A fresh checkout - the
+# state "make fetch" leaves, and the state of a board build's tree before its
+# first build - was reported as a failure ("dosbox-core has 7 changed files, the
+# patches touch 11"), which is a true sentence and a useless one: the answer to
+# "the tree does not carry the patches" is to apply them, which is exactly what
+# core-patch does and what every build does.  A check that fires on a normal
+# state, and whose remedy is another target, is a check nobody runs twice.
+#
+# So: apply (idempotent, silent when there is nothing to do), then count.
+check-core-patch:
+	@$(MAKE) --no-print-directory core-patch DOSBOX_DIR="$(DOSBOX_DIR)"
+	@d="$(DOSBOX_DIR)"; \
+	if [ ! -d "$$d/.git" ]; then echo "  ok   dosbox-core not fetched: nothing to check"; exit 0; fi; \
+	n=$$(git -C $$d diff --name-only | wc -l); \
+	want=$$(grep -h '^+++ b/' $(DOSBOX_PATCHES) | sed 's|^+++ b/||' | sort -u | wc -l); \
+	if [ "$$n" -ge "$$want" ]; then echo "  ok   dosbox-core carries the patches ($$n files changed)"; \
+	else echo "  FALLO dosbox-core has $$n changed files, the patches touch $$want"; exit 1; fi
 
 # Quick check that the tree we were given is the revision the port expects.
 check-rev:

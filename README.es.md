@@ -28,6 +28,7 @@ compila para la Pi 3, la familia Pi 4 (incluidas la 400 y la CM4) y la Pi 5.
 - [Imágenes de CD y de disquete (`IMGMOUNT`)](#imágenes-de-cd-y-de-disquete-imgmount)
 - [Teclas](#teclas)
 - [El panel de estado](#el-panel-de-estado)
+- [Red (IPX)](#red-ipx)
 - [Cómo funciona](#cómo-funciona)
 - [Pruebas](#pruebas)
 - [Problemas típicos](#problemas-típicos)
@@ -441,6 +442,115 @@ Se parsea y se valida, pero todavía no se aplica: hacerlo significaría pisar a
 governor, y eso no está en este hito. Cualquier valor distinto de `auto` produce un
 aviso en el log.
 
+### `net = dhcp | off`, `ip`, `netmask`, `gateway`  *(nuevo en `.83`)*
+
+La dirección de red, para los juegos con IPX (DOOM, Heretic, Warcraft II, ...).
+
+```
+net = dhcp                  # el defecto: se la pide al router
+```
+
+o, para una dirección fija:
+
+```
+ip      = 192.168.1.50
+netmask = 255.255.255.0
+gateway = 192.168.1.1
+```
+
+| Clave | Valores | Qué hace |
+|---|---|---|
+| `net` | `dhcp` (defecto), `off` | `dhcp` pide dirección; `off` no arranca la red |
+| `ip` | `a.b.c.d`, cada campo 0-255 | **una dirección escrita aquí ES el interruptor**: con `ip` no se usa DHCP, y no hay un segundo ajuste que pueda contradecirla |
+| `netmask` | `a.b.c.d` | opcional, sólo tiene sentido con `ip` |
+| `gateway` | `a.b.c.d` | opcional, sólo tiene sentido con `ip` |
+
+No hay `static = yes` ni nada parecido a propósito: con dos interruptores existe el
+estado en el que se contradicen, y con uno no.
+
+`netmask` y `gateway` **sin `ip`** no se usan (no hay dirección a la que
+ponérselos) y el log lo dice: `netmask/gateway need an ip = ; using DHCP`.
+
+Una línea que no se puede leer como dirección (un campo de más, un 256, un campo
+vacío) **se avisa en el log y se ignora**, y la tarjeta arranca igual, como el resto
+de este fichero. Las direcciones se escriben con cuatro números decimales separados
+por puntos; el parser las valida en el sitio y no las convierte a un entero de 32
+bits, que es donde se cuelan los errores de orden de bytes.
+
+**En `.83` la red se arranca de verdad**, y su resultado está en el log de
+arranque, en una línea:
+
+| Línea | Qué significa |
+|---|---|
+| `net: DHCP 192.168.1.77 up` | el router dio esa dirección; es la que usará IPX |
+| `net: fixed 192.168.1.50 up` | la dirección de `boot.conf`, en uso |
+| `net: off (net = off in boot.conf)` | se pidió no arrancar la red |
+| `net: DHCP not up after boot wait; IPX will report no network` | no llegó en 3 s; **el arranque sigue** |
+| `net: cannot initialise the network; continuing without it` | no hay dispositivo (ni cable, ni chip, ni firmware) |
+
+La espera está acotada a **3 segundos** y nunca impide que arranque DOS: si la red
+no llega a tiempo, el puerto lo dice y sigue. Un arranque que se queda colgado
+esperando a un router que no está sería indistinguible de una placa muerta, y por
+eso no se hace.
+
+**Ethernet o WLAN se elige por la tarjeta, no por una clave**: si en la raíz hay
+un `wpa_supplicant.conf`, se elige WLAN; si no, Ethernet (cable, o un adaptador USB
+soportado: LAN7800, SMSC951x, CDC-ECM del propio Pi 3/4/5). La consecuencia que
+conviene saber: **un `wpa_supplicant.conf` olvidado en la tarjeta hace que se elija
+WLAN aunque haya cable**. Para WLAN hacen falta también el firmware en `/firmware/`
+y una línea `country=`.
+
+**No hay reserva, y es a propósito** (esto cambió en `.84`). El puerto elige un
+dispositivo y hace **un** intento por arranque. Reintentar con el otro no es
+gratis: un segundo `mNet.Initialize()` vuelve a entrar en la capa de dispositivo, y
+en un Pi 4 eso termina en
+
+```
+assert (!m_bInterruptConnected);        (lib/bcm54213.cpp:670)
+```
+
+que es la línea roja que imprimió `.83`. Así que si el dispositivo elegido no
+arranca, el log lo dice y DOS arranca sin red; para pedir el cable, se borra el
+`wpa_supplicant.conf`. Lo que se eligió y lo que pasó son dos líneas del log:
+
+```
+net: device WLAN                     (o "net: device Ethernet")
+net: DHCP 192.168.1.77 up
+```
+
+### `log_file = off | RUTA`  *(nuevo en `.85`)*
+
+Dónde se guarda el log de arranque, además de mostrarse.
+
+```
+log_file = SD:/dosbox.log      # el defecto
+```
+
+| Valor | Qué hace |
+|---|---|
+| `SD:/dosbox.log` (defecto) | todo el log del arranque, en ese fichero, vaciado en cada arranque |
+| `SD:/cualquier.log` | cualquier ruta de la tarjeta, máximo 63 caracteres |
+| `off` | sin fichero: el log se queda sólo en la pantalla (y en tty1), como en `.84` |
+
+Por qué existe: una línea en una pantalla no se puede buscar con `grep`, ni pegar
+en un informe, y desaparece al reiniciar; hasta `.85` la única copia que sobrevivía
+estaba en un cable USB-TTL en los pines serie. La primera prueba de red no debe
+depender de un cable, porque entonces una incógnita se convierte en dos.
+
+**No es un segundo log.** El logger de Circle recibe un destino del puerto que pinta
+la línea igual que antes y además la entrega al fichero, así que el fichero tiene
+las líneas que el puerto nunca ve: `genet: MAC address is ...`, las del driver de
+WLAN, las de la tarjeta, y cada `Variable ipx::... updated to true`.
+
+`boot_log=` no cambia de significado ni gana uno: decide qué se **pinta**. Una
+tarjeta con `boot_log = off` sigue teniendo un fichero completo.
+
+Coste y límite honesto: el fichero va con búfer (4 KB, se vuelca cuando el búfer
+está a tres cuartos o cada 2 s), porque una escritura a la tarjeta por línea cuesta
+frames en un Pi que está emulando un 486. Lo que siga en el búfer cuando se corte la
+luz se pierde: un log que termina a mitad de frase es una forma normal de terminar,
+y las últimas líneas antes de un reset suelen estar, no siempre.
+
 ### Lo que deliberadamente **no** está en `boot.conf`
 
 * **El ritmo de frames.** El core anuncia la frecuencia de refresco de su propio
@@ -832,6 +942,236 @@ segundo; `drop` son muestras de audio descartadas por segundo; `HDMI 1397/5292` 
 la cola del dispositivo de audio en frames de hardware. Las constantes son
 normales. Un `drop` que sube sin parar mientras el sonido entrecorta, no.
 
+## Red (IPX)
+
+IPX es lo que usaban los juegos de DOS para jugar en red: DOOM, Heretic, Hexen,
+Warcraft II, Duke Nukem 3D. Esta sección dice exactamente hasta dónde está, para
+que nada de lo que se lea aquí se confunda con algo que funcione.
+
+**Estado en `.85`, en una tabla, y la tercera fila es la honesta:**
+
+| Pieza | Estado |
+|---|---|
+| claves de red en `boot.conf` (`net`, `ip`, `netmask`, `gateway`) | **hecho**, 33 casos en `make check-bootconf` |
+| la red arranca: un dispositivo, un intento, espera de 3 s, una línea de log | **hecho**, `make check-net`, y visto en placa |
+| la capa `SDL_net` que llama el túnel de IPX (`src/platform/bare_sdlnet.*`) | **escrita y verde en el host**: `make check-sdlnet` (21 casos) *y* `ipx.cpp` + `ipxserver.cpp` reales compilados contra ella |
+| `C_IPX=1`, `ipx.cpp`/`ipxserver.cpp` en la imagen, la opción `ipx` contestada `true` | **en el árbol**, pero **todavía no visto en placa** |
+| `IPXNET` + `IPXSETUP.EXE` entre dos máquinas | **sin probar**; es la siguiente sesión de placa |
+
+**Qué cambió `.84` en el arranque de la red**, porque es lo que se colgaba: el
+puerto ya no hereda la mitad «red» de circle-stdlib. Llama a
+`CStdlibAppStdio::Initialize()` - pantalla, USB, FatFs, newlib y ninguna red -,
+luego lee `boot.conf`, y después arranca la red él mismo con **un** único
+`mNet.Initialize (FALSE)` y una espera **acotada** de 3 s. Los dos métodos de
+`CStdlibAppNetwork` arrancan la red: eso es lo que hizo que `.83` la arrancara dos
+veces e imprimiera `genet: MAC address is ...` dos veces; y su espera no tiene
+límite, que en una tarjeta sin cable es una pantalla en negro para siempre.
+
+**Un dispositivo, un intento**, elegido por si hay `wpa_supplicant.conf` en la
+tarjeta. No hay reserva: un segundo `mNet.Initialize()` después de uno fallido
+vuelve a entrar en la capa de dispositivo, y en un Pi 4 un dispositivo cuyo
+arranque llegó a conectar su interrupción aborta con
+
+```
+assert (!m_bInterruptConnected);        (lib/bcm54213.cpp:670)
+```
+
+que es la línea roja que imprimió `.83`. Si el dispositivo elegido no arranca, el
+log lo dice y DOS arranca sin red; para pedir el cable, se borra el
+`wpa_supplicant.conf`.
+
+**Cómo se comprueba lo que ya hay, sin placa**: la línea `net:` del arranque. Si
+dice `up` con una dirección, el stack de Circle funciona y el resto de IPX tiene
+sobre qué construir. Si dice `not up`, el problema es de cable, de router o de
+`wpa_supplicant.conf` - y está dicho antes de que DOS arranque, no dentro de un
+juego. Dos líneas, siempre:
+
+```
+net: device Ethernet
+net: DHCP 192.168.1.77 up
+```
+
+**Y `SD:/dosbox.log` tiene el arranque entero dentro** (nuevo en `.85`, ver
+[`log_file`](#log_file--off--ruta--nuevo-en-85)), que es lo que hace posible esa
+prueba sin un cable USB-TTL en los pines serie.
+
+**La capa `SDL_net`, y qué es.** El IPX de DOSBox no habla con el hardware, habla
+con `SDL_net`, y Circle no la tiene. `src/platform/bare_sdlnet.cpp` implementa las
+llamadas que el túnel hace de verdad, sobre el `CSocket` de Circle; el `SDL_net.h`
+que incluye el núcleo es `src/dosbox-stub/SDL_net.h`, que no hace nada más que
+apuntar a esa capa. Se compila dos veces a propósito - contra Circle en la imagen,
+y en el host contra dobles -, y `make check-sdlnet` comprueba dos cosas: 21 casos de
+comportamiento (orden de bytes de `IPaddress.host`, que `NULL`/`"localhost"`
+signifiquen «yo», `Send` frente a `SendTo`, que `Recv` no bloquee nunca) y que el
+`ipx.cpp` e `ipxserver.cpp` **reales** del núcleo fijado compilan con `C_IPX=1`
+contra ella, con las **11** funciones que llaman definidas.
+
+**Corregido por fuente (era una suposición mía en `IPX-TANDA-B-DISENO.md`):** decía
+que el túnel necesitaba `select()` y unas 24 llamadas a 15 funciones de `SDL_net`.
+Contadas sobre el código **vivo** (sin comentarios) en `7bcf083`: **41 llamadas en
+`ipx.cpp` + 17 en `ipxserver.cpp` = 58**, y las funciones que se llaman son **11**:
+`Init`, `GetError`, `ResolveHost`, `Read16`, `Write16`, `Write32`, `UDP_Open`,
+`UDP_Bind`, `UDP_Send`, `UDP_Recv`, `UDP_Close`. **`select()` no aparece**: las dos
+únicas referencias a sockets sets están dentro de un bloque comentado
+(`ipxserver.cpp`, `closeSocket`) o son sólo la declaración, y los `TCP_*` también
+están comentados (`ipx.cpp:766`). Eso hace la capa algo más pequeña de lo que decía
+el diseño, pero no la hace opcional.
+
+**Por qué la opción la tiene que contestar el frontend y no `dosbox.conf`**, para el
+registro, porque la trampa parece un error de configuración: el IPX de DOSBox-core
+mira `[ipx] ipx`, que sólo existe si el núcleo se compila con `C_IPX`, y libretro
+escribe el valor de la opción del frontend **encima** del fichero `.conf`. Con
+`C_IPX=1` y sin respuesta del frontend, el núcleo registraría
+`Variable ipx::ipx updated to false` y no habría INT 7Ah diga lo que diga la
+tarjeta. Así que el puerto contesta `"true"` (`src/platform/bare_coreopts.h`) y
+`sd/dosbox.conf` lleva la línea `[ipx] ipx=true` que le corresponde.
+
+**Cómo se usa, cuando esté en una placa**: `IPXNET.COM` lo registra el núcleo al
+arrancar IPX (no hay ningún fichero que copiar). Dentro de DOS:
+
+```
+IPXNET STARTSERVER             esta máquina hace de servidor, UDP 213, y se une a sí misma
+IPXNET CONNECT 192.168.1.50    las demás se unen a la que hace de servidor (puerto 213)
+IPXNET STATUS                  a qué está conectada esta sesión
+IPXNET PING                    quién más hay, y cuánto tarda el viaje de ida y vuelta
+```
+
+y después la configuración de red del propio juego (DOOM: `IPXSETUP.EXE`) y empezar
+una partida multijugador. Es **DOSBox contra DOSBox**: un PC con MS-DOS real y
+Novell IPX habla IPX sobre Ethernet 802.3 en el cable, y este puerto no tiene puente
+para eso.
+
+**WLAN: el fichero exacto, y qué redes acepta.** El port no inventa formato: lo lee
+el `wpa_supplicant` de hostap que Circle empaqueta, con su parser de siempre. Lo que
+sigue está sacado de ese código, no de la costumbre.
+
+### `wpa_supplicant.conf`, en la raíz de la tarjeta
+
+```
+country=ES
+
+network={
+        ssid="mi-red"
+        psk="mi-contraseña"
+        proto=WPA2
+        key_mgmt=WPA-PSK
+}
+```
+
+* **`country=` va suelto, fuera del bloque** (es una clave global). Código ISO de dos
+  letras. Sin él, el supplicant **no arranca el driver**: `Circle` solo llama a
+  `set_country` si hay dos letras (`wpa_supplicant.c`), y el driver rechaza un código
+  inválido con `Invalid country code` (`driver_circle.cpp`). El propio README de
+  Circle: «the alpha2 ISO/IEC code of the country … must be set too».
+* **`network={ … }`**: la llave de apertura en la misma línea, `network={` — así lo
+  busca el parser (`config_file.c`). Las líneas de dentro, una por clave.
+* `#` empieza un comentario, **salvo dentro de comillas** (`utils/config.c`,
+  `wpa_config_get_line`): una contraseña con `#` no se rompe.
+* `ssid` y `psk` entre comillas. Una `psk` de 8 a 63 caracteres es una contraseña;
+  exactamente 64 dígitos hexadecimales se leen como la clave ya derivada.
+* **SSID oculto**: añade `scan_ssid=1` dentro del bloque (está en las notas de la
+  versión de Circle).
+* Puedes poner varios bloques `network={ }`; se elige por `priority=` y por lo que
+  encuentre.
+
+### El firmware del chip WLAN: cuál es el tuyo y de dónde sale
+
+El chip WLAN de la Pi **no lleva su firmware dentro**: lo pide por SDIO al arrancar y
+Circle se lo sube a su RAM. Circle no lo compila en el kernel, así que tiene que
+estar en la tarjeta, en `/firmware/`. Y **el nombre depende del chip, no de que la
+placa sea «una Raspberry Pi»**:
+
+| Chip (id) | Ficheros | Placas |
+|---|---|---|
+| BCM43430 rev 1 | `brcmfmac43430-sdio.bin/.txt/.clm_blob` | Pi 3 (primeras), Zero W |
+| BCM43430 rev 2 (=43436) | `brcmfmac43436-sdio.bin/.txt/.clm_blob` | Pi 3 B+, Zero 2 W (algunas) |
+| BCM43455 rev 6 | `brcmfmac43455-sdio.bin/.txt/.clm_blob` | Pi 3 B+, Pi 4 B, **Pi 400** |
+| BCM43455 rev 9 (=43456) | **`brcmfmac43456-sdio.bin/.txt/.clm_blob`** | **Pi 400 (rev. reciente), CM4** |
+| BCM43455 en la Pi 5 | `brcmfmac43455-sdio.raspberrypi,5-model-b.*` | Pi 5 |
+
+No lo digo de memoria: la tabla está en `ether4330.c` del propio Circle (el array
+`firmware[]`, que empareja `chipid`+`chiprev` con el nombre del fichero), y el log
+enseña las tres primeras líneas de la elección:
+
+```
+wlan: ether4330: chip 0x4345 rev 9 type 1        <- chip 43455, revisión 9 -> 43456
+wlan: File: SD:/firmware/brcmfmac43456-sdio.bin
+wlan: File does not exist
+```
+
+Esa primera línea es un dato, no una etiqueta: `chip 0x4345 rev 9` **es** la clave
+que elige el `43456`. Una Pi 400 con `rev 6` pediría `brcmfmac43455-sdio.bin`; por eso
+no vale copiar «los de la Pi 4» sin mirar el log.
+
+De dónde se sacan, en este orden:
+
+1. **En el repo de Circle**: `make` dentro de `addon/wlan/firmware`. Su `Makefile` los
+   baja de `RPi-Distro/firmware-nonfree` en un commit fijo (`FIRMWARE ?= c9d3ae6…`),
+   que es la fuente que Circle considera buena. **Esa es la vía recomendada.**
+2. **En este repo**: `entrega/firmware/` trae los tres del 43456 ya descargados de
+   ese mismo commit, porque es lo que pide tu placa. `make-sd.sh` los copia a
+   `/firmware/` de la tarjeta automáticamente.
+3. **A mano**, del mismo sitio:
+   `https://github.com/RPi-Distro/firmware-nonfree/tree/c9d3ae6584ab79d19a4f94ccf701e888f9f87a53/debian/config/brcm80211`
+   - `brcm/brcmfmac43456-sdio.bin` y `brcm/brcmfmac43456-sdio.txt`,
+   - y el blob de regulación **sólo** desde `cypress/`; el `brcm/brcmfmac43456-sdio.clm_blob` de ese árbol **no** es el fichero que esperas.
+
+**Trampa que cuesta una tarde**: el `.bin` del 43455 no está en `brcm/` sino que se
+llama **`cyfmac43455-sdio-minimal.bin`** (en `cypress/`), y hay que guardarlo con el
+nombre `brcmfmac43455-sdio.bin`. Eso es exactamente lo que hace el `Makefile` de
+Circle y por eso conviene usarlo en vez de bajar a mano. Los `.txt` (NVRAM) y los
+`.clm_blob` (regulación) sí están en `brcm/`.
+
+**Por qué `/firmware/` y no la raíz.** El driver no busca el fichero: forma la ruta
+concatenando un prefijo que se le pasa al construirlo con el nombre que ha elegido
+de la tabla (`namec()` en `p9chan.cpp`: `Path.Format("%s%s", s_pPath, name)` y luego
+`f_open`). Ese prefijo es `CSTDLIBAPP_WLAN_FIRMWARE_PATH`, y en circle-stdlib vale
+`SD:/firmware/`. Poner los ficheros en la raíz no es «más ordenado»: no se
+encuentran, porque nadie los busca ahí. (Y por la misma razón la ruta es absoluta:
+`SD:/…` se resuelve contra la unidad montada, no contra el directorio actual de
+FatFs.)
+
+**Qué pasa si falta.** Nada catastrófico, y el log lo dice entero: el intento de WLAN
+falla, `mNet.Initialize()` devuelve FALSE **antes** de crear la tarea de red, el port
+prueba el siguiente dispositivo de la lista y sigue por Ethernet. La primera línea
+(`chip … rev …`) sale siempre; si no sale, el problema es más abajo que un fichero
+(contacto SDIO, chip ausente), no el nombre.
+
+### Qué tipos de red admite
+
+La librería que se compila para Circle (`wpa_supplicant/Makefile.circle` del
+submódulo `hostap`) define `CONFIG_DRIVER_CIRCLE`, `CONFIG_CRYPTO_INTERNAL`,
+`CONFIG_BACKEND_FILE`, `CONFIG_NO_CONFIG_WRITE`, `CONFIG_NO_RANDOM_POOL`,
+`CONFIG_NO_ROBUST_AV`, `CONFIG_NO_WMM_AC` e `IEEE8021X_EAPOL`. De ahí sale esto, que es
+lo que el binario **puede** hacer:
+
+| Red | ¿Funciona? | Por qué |
+|---|---|---|
+| **WPA2-PSK (AES/CCMP)**, WPA-PSK | **sí** | es el caso del ejemplo de Circle (`proto=WPA2`, `key_mgmt=WPA-PSK`) y el que se ha probado en placa según su README |
+| WPA2-PSK con **TKIP** y WPA (v1) | debería | el código de RSN está compilado; **no verificado en placa por mí** |
+| **Abierta**, sin contraseña | `key_mgmt=NONE`, sin `psk` | el parser lo admite; **no verificado en placa** |
+| **WEP** | `key_mgmt=NONE` + `wep_key0=…` | el parser tiene las claves WEP; WEP está obsoleto y no lo recomiendo |
+| **WPA3 / WPA2-WPA3 mixto (SAE)** | **no** | en esa compilación no hay SAE: no se compila ningún `sae.o`/`dragonfly`, y `CONFIG_SAE` no está definido |
+| **WPA-Enterprise (802.1X/EAP)**: `key_mgmt=WPA-EAP` | **no** | se compila `tls_none.o` y ningún método EAP (`eap_tls`, `eap_peap`, `eap_ttls`…), así que no hay con qué autenticarse |
+| **WPS** | **no** | no está compilado |
+
+En la práctica: si tu router ofrece **WPA2-PSK** (o un modo mixto que incluya WPA2),
+funciona. Si sólo ofrece **WPA3**, no. La mayoría de routers domésticos se pueden
+poner en «WPA2/WPA3 mixto» o «WPA2-PSK (AES)» y entonces sí.
+
+Sin `wpa_supplicant.conf` el port va por Ethernet y no toca nada de eso. **El chip
+WLAN lo lee todo de la misma tarjeta**: si `/firmware/` está vacío, el driver de
+Circle falla, el log lo dice (`wlan: File: SD:/firmware/…` + `File does not exist`) y
+el port sigue por Ethernet.
+
+**Lo que IPX no es, aquí.** No es TCP/IP: no hay tarjeta de red emulada de tipo
+NE2000 en este núcleo, así que un Windows 3.1 con su driver de red no va a
+encontrar adaptador. IPX en DOSBox es **un túnel UDP por el puerto 213**: una
+máquina hace de servidor (`IPXNET STARTSERVER`) y las demás se conectan a ella
+(`IPXNET CONNECT <ip> 213`). Un PC DOS real con IPX de Novell habla IPX sobre
+Ethernet 802.3, que es otro protocolo en el cable, y para eso haría falta un
+puente que este port no tiene.
+
 ## Cómo funciona
 
 El port es un **frontend libretro** para un único core. DOSBox-core se escribió
@@ -850,6 +1190,10 @@ que hay debajo es de este port:
   DOSBox-core, sobre el planificador cooperativo de Circle.
 * `src/platform/bare_sysinfo.cpp` y `governor_policy.h` - el governor del reloj
   ARM, su tabla de niveles y sus reglas de decisión.
+* `src/platform/bare_net.h` y `bare_net.cpp` - el dispositivo (Ethernet o WLAN,
+  según haya `wpa_supplicant.conf`), las direcciones que recibe el stack de
+  Circle y la línea `net:` del log. El arranque de la red en sí lo pone
+  `CStdlibAppNetwork` de circle-stdlib, del que hereda `CKernel`.
 * `src/platform/bare_dynarec.cpp` - la caché de código que necesita el JIT y que
   el hardware sin sistema operativo no da por sí solo.
 * `src/platform/bare_storage.h` - el vaciado de la tarjeta, que es lo que hace de
@@ -885,6 +1229,10 @@ make distclean       # borra build/ y third_party/ (conserva opt/)
 | `check-platform` | los símbolos que promete `bare_env.h` frente a los que definen los ficheros de plataforma |
 | `check-kernel` | que `kernel.cpp` compile contra un doble de circle-stdlib |
 | `check-bootconf` | el parser de `/boot.conf`, con ficheros que la gente escribe de verdad |
+| `check-includes` | que toda función definida en una cabecera de `src/` sea `static`/`inline`/`constexpr`. Parece nimio: es lo que convierte un «multiple definition» en la placa en un fallo de dos segundos aquí |
+| `check-init-order` | que `kernel.cpp` arranque con `CStdlibAppStdio::Initialize()` y llame a `mNet.Initialize()` **una** vez. Arrancar la red dos veces aborta la placa (`bcm54213.cpp`: `assert (!m_bInterruptConnected)`), y eso pasó en `.83` |
+| `check-kernel-size` | un techo al tamaño de `kernel.o` compilado en el host: que un crecimiento bruto no se esconda dentro de «ya no arranca» |
+| `check-net` | `bare_net.cpp`: elección de dispositivo (WLAN por `wpa_supplicant.conf`), las direcciones que recibe Circle y la línea de log de la red. **No** prueba la red: eso es la placa |
 | `check-scaling` | relación de aspecto y uso de pantalla del escalador, por modo |
 | `check-dynarec` | el recorrido de tablas de página que hace ejecutable la caché del JIT |
 | `check-coreopts` | los ciclos de CPU que el frontend le pide al core |
@@ -901,6 +1249,17 @@ informan **OMITIDO con estado distinto de cero**, a propósito. Un check que no
 puede mirar no es un check que pasa.
 
 ## Problemas típicos
+
+**La placa se queda en la pantalla de colores del arranque.** Ese arcoíris lo pinta
+el firmware **antes** de cargar el kernel, así que lo que falla es el kernel o lo
+que hace en sus primeros microsegundos; y como todavía no hay framebuffer, no hay
+log que leer. Ya pasó una vez, en `.83`: el port declaraba un `CScheduler` propio
+además del que trae la clase base de circle-stdlib, y el constructor de `CScheduler`
+empieza con un `assert` que aborta si ya existe uno; en una placa sin sistema
+operativo un `assert` es `halt()`, o sea exactamente esta pantalla. Si vuelve a
+pasar, lo primero que hay que mirar es **qué se construye dos veces** al heredar de
+una clase de Circle o de circle-stdlib, y lo segundo que el `kernel=` de
+`config.txt` corresponda a la placa (`[pi4]` incluye la Pi 400).
 
 **`make` dice `Config.mk not found`.** Circle no está compilado. Ejecuta
 `./scripts/setup.sh`.

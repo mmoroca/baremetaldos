@@ -70,6 +70,7 @@ size_t retro_get_memory_size (unsigned id);
 }
 
 static const char FromBare[] = "dosbox";
+static const char FromFrontend[] = "frontend";
 
 // ---------------------------------------------------------------------------
 // Frontend state
@@ -131,12 +132,29 @@ bool s_KeyState[512];
 // logger wants.
 static void BareLogCallback (retro_log_level level, const char *fmt, ...)
 {
-	char buffer[256];
+	// One line of the core.  256 was already the size in .85; the constant
+	// exists because the de-duplication table below has to be at least as big.
+	enum { BARE_LOG_LINE_MAX = 256 };
+	char buffer[BARE_LOG_LINE_MAX];
 
 	va_list args;
 	va_start (args, fmt);
 	vsnprintf (buffer, sizeof buffer, fmt, args);
 	va_end (args);
+
+	// The core's own formatter puts the newline INSIDE the format string
+	// (libretro/src/log.h: `log_cb (msg_level, "%s\n", text)`), and Circle's
+	// logger adds one after whatever it is handed.  So the .85 board log has an
+	// empty line after every single core line - 212 of its 551 lines - and the
+	// file is twice as long as what it reports.
+	//
+	// Stripped here, in the port, and not in the core: one newline, no other
+	// edit to the message, and the same buffer the display would have painted.
+	size_t nLength = strlen (buffer);
+	while (nLength > 0 && (buffer[nLength - 1] == '\n' || buffer[nLength - 1] == '\r'))
+	{
+		buffer[--nLength] = '\0';
+	}
 
 	int circleLevel;
 	switch (level)
@@ -661,6 +679,272 @@ extern "C" void BarePushMouse (int nDX, int nDY, u32 nButtons)
 // the documented libretro behaviour for an unsupported feature.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// The answer to an option that is not ours: a value from the option's own list
+// ---------------------------------------------------------------------------
+//
+// Why this exists at all, and it is the one thing the .85 board log taught that
+// no amount of reading had: `RETRO_ENVIRONMENT_GET_VARIABLE` has three possible
+// answers, and this port only ever gave two of them.
+//
+//   return true,  *value = one of the option's values  -> used, no message
+//   return true,  *value = a string the option does not list
+//                                                      -> "Current value for core
+//                                                          option X not found."
+//   return false                                       -> "RETRO_ENVIRONMENT_
+//                                                          GET_VARIABLE failed
+//                                                          for core option X."
+//                                                          -> AND the core falls
+//                                                             back to its own
+//                                                             default, which is
+//                                                             applied OVER
+//                                                             dosbox.conf.
+//
+// The 90-line wall of "GET_VARIABLE failed" in the log was the third answer.  It
+// is not only noise: `retro::CoreOptions::operator[]` returns
+// `option->defaultValue()` in that path, so the core writes its own defaults over
+// the card's dosbox.conf for every option this port does not answer - the exact
+// bug bare_coreopts.h documents for `cpu_cycles`, still there for `ipx`.
+//
+// What is needed is the option's own value list, and the frontend has it.  The
+// core calls `RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2` (or V2_INTL, or V1) during
+// `retro_set_environment`, before it asks for a single value; this file used to
+// answer "no" to those, which is the other half of the same mistake.  So: keep the
+// values while they are being handed over, and answer with the first value of the
+// option's list - literally what the core's own documentation of `retro_variable`
+// says the frontend does (`"CPU Core; auto|dynamic|normal|simple"` -> answer
+// "auto" unless the user chose otherwise).  There is no option UI here, so "the
+// user chose otherwise" never happens and the first value IS the core default.
+//
+// And the keys this port DOES answer stay answered by bare_coreopts.h; that table
+// is consulted first, and nothing here can override it.
+//
+// Cost: a few hundred bytes of pointers into structures the core keeps alive for
+// the whole session (retro_set_environment's data is static in the core), so this
+// copies nothing but key/value pointers, and the values are copied into the table
+// below (32 bytes each) because a *string* value must not point into the core's
+// table: on the v1 and legacy interfaces that table is rewritten when an option's
+// value list is locked, and a pointer into it would then read the locked value
+// instead of the one the entry was created with.
+#define BARE_OPTION_TABLE_SIZE 256
+
+struct TBareOptionTable
+{
+	const char *pKey;
+	const char *pDefaultValue;   // the core's declared default, NOT the first of its list
+};
+
+static TBareOptionTable s_Options[BARE_OPTION_TABLE_SIZE];
+static unsigned s_nOptions = 0;
+
+// "Option label; value1|value2|..." -> value1.  The label is for a UI this port
+// does not have.  A value list that is empty or missing is not a valid entry and
+// is dropped: answering with something invented would be worse than the core's
+// own default.
+static const char *FirstValueOf (const char *pValues)
+{
+	if (pValues == nullptr)
+	{
+		return nullptr;
+	}
+
+	const char *pSemicolon = strchr (pValues, ';');
+	if (pSemicolon == nullptr)
+	{
+		return nullptr;
+	}
+
+	const char *pStart = pSemicolon + 1;
+	while (*pStart == ' ')
+	{
+		pStart++;
+	}
+
+	if (*pStart == '\0' || *pStart == '|')
+	{
+		return nullptr;
+	}
+
+	return pStart;
+}
+
+// One entry: the key, and the value this port answers when it has no opinion.
+//
+// **The declared default, not the first value of the list.**  It used to be the
+// first, reasoning that a frontend with no UI has never chosen anything and the
+// list starts at the default.  .86's board log is where that reasoning died:
+//
+//     Current value for core option "ipx" not found.
+//     Variable ipx::ipx updated to false.
+//
+// The core's ipx entry is { true, false } with the default **false**, so "first of
+// the list" was true and the answer was false.  Sixty-three options came out that
+// way in the same log, and the one that matters here is IPX: the port answers
+// "true" in bare_coreopts.h, but `retro::CoreOptions::operator[]` looks the
+// frontend's string up in the option's value list by `toString()` and, on a miss,
+// logs the line above and applies `defaultValue()`.  An answer the core cannot
+// match is worth exactly as much as no answer - the trap bare_coreopts.h documents
+// for cpu_cycles, one option along, a second time.
+/// \brief Is this one of the core's option keys, as opposed to one of its values?
+///
+/// `.86`'s board log answered a question that had been open since `.85`: why the
+/// core reports `Current value for core option "X" not found.` for sixty-three
+/// *different* keys in one boot, including ones this port never answers.
+///
+/// Part of it is in dosbox-core's CoreOptions.cpp: `updateFrontend()` builds the
+/// v2 definitions and then, for every option, calls
+/// RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY with that option's key.  This port
+/// did not implement that command, so it fell into the `default:` arm - the one
+/// written for SET_CORE_OPTIONS_V2/V1/v0 - and treated a struct whose first
+/// member is `const char *key` as an option *definition*.
+///
+/// The three interfaces all start with `const char *key;` (the v0 `retro_variable`
+/// has `key` and then `value`, which is why both are read here), so reading them
+/// wrongly does not crash and does not look wrong: it produced a table with
+/// duplicated entries, half-filled ones, and - because `retro_core_option_value`
+/// is `{value, label}` and a `bool` display flag is not a pointer - whatever the
+/// following bytes happened to hold.
+///
+/// The rule below is deliberately narrow: ASCII letters, digits, '_' and '.',
+/// which covers every key the core has (`sbtype`, `mt32.reverb.mode`, `vga_hz`)
+/// and none of the labels it also sends ("SVGA (S3 Trio64)", "OFF").
+static bool IsPlainOptionKey (const char *pKey)
+{
+	if (pKey == nullptr || *pKey == '\0' || strlen (pKey) >= 32)
+	{
+		return false;
+	}
+
+	for (const char *p = pKey; *p != '\0'; p++)
+	{
+		const bool bOk = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')
+			      || (*p >= '0' && *p <= '9') || *p == '_' || *p == '.';
+		if (!bOk)
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+static char s_OptionStrings[BARE_OPTION_TABLE_SIZE][32];
+
+static void RememberOption (const char *pKey, const char *pDefaultValue)
+{
+	if (pKey == nullptr || pDefaultValue == nullptr || s_nOptions >= BARE_OPTION_TABLE_SIZE)
+	{
+		return;
+	}
+
+	// Only names that are the core's plain option keys.  The core hands over
+	// option *values* through this same interface in one case - see
+	// RememberOptionsV2's note - and an answer to a value name is never looked
+	// up, so keeping it would only push real options out of a fixed-size table.
+	if (!IsPlainOptionKey (pKey))
+	{
+		return;
+	}
+
+	// The table is filled from a list of several hundred entries; a duplicate key
+	// is not an error in libretro (the last definition wins) and it is not one
+	// here either.
+	for (unsigned i = 0; i < s_nOptions; i++)
+	{
+		if (strcmp (s_Options[i].pKey, pKey) == 0)
+		{
+			strncpy (s_OptionStrings[i], pDefaultValue,
+				 sizeof s_OptionStrings[i] - 1);
+			s_OptionStrings[i][sizeof s_OptionStrings[i] - 1] = '\0';
+			s_Options[i].pDefaultValue = s_OptionStrings[i];
+
+			return;
+		}
+	}
+
+	const unsigned nEntry = s_nOptions++;
+	strncpy (s_OptionStrings[nEntry], pDefaultValue, sizeof s_OptionStrings[nEntry] - 1);
+	s_OptionStrings[nEntry][sizeof s_OptionStrings[nEntry] - 1] = '\0';
+	s_Options[nEntry].pKey = pKey;
+	s_Options[nEntry].pDefaultValue = s_OptionStrings[nEntry];
+}
+
+// The v2 structures (libretro.h: retro_core_option_v2_definition).  Both the
+// internationalised and the plain form end in the same definitions array.
+static void RememberOptionsV2 (const retro_core_option_v2_definition *pDefs)
+{
+	if (pDefs == nullptr)
+	{
+		return;
+	}
+
+	for (const retro_core_option_v2_definition *pDef = pDefs; pDef->key != nullptr; pDef++)
+	{
+		// `default_value` is the core's own answer to "what should this be when
+		// nobody chose": libretro.h documents it as one of the values in
+		// `values`, and dosbox-core keeps it in step with CoreOptionValue's
+		// default (libretro/src/CoreOptions.cpp fills the struct from it).
+		//
+		// Deliberately NOT `values[0].value`: for ipx that is "true" and the
+		// default is false, so the two disagree, and answering with the first
+		// value is what made the core reject every one of 63 options in .86.
+		RememberOption (pDef->key, pDef->default_value);
+	}
+}
+
+static void RememberOptionsV1 (const retro_core_option_definition *pDefs)
+{
+	if (pDefs == nullptr)
+	{
+		return;
+	}
+
+	for (const retro_core_option_definition *pDef = pDefs; pDef->key != nullptr; pDef++)
+	{
+		RememberOption (pDef->key, pDef->default_value);	// see RememberOptionsV2
+	}
+}
+
+// Always-valid `retro_variable` form: the old SET_VARIABLES interface, one
+// "label; a|b|c" string per key.
+static void RememberOptionsLegacy (const retro_variable *pVars)
+{
+	if (pVars == nullptr)
+	{
+		return;
+	}
+
+	for (const retro_variable *pVar = pVars; pVar->key != nullptr; pVar++)
+	{
+		// The legacy format has no field for a default - only "label; a|b|c" -
+		// so here the first value IS the best available answer.  It is also the
+		// interface dosbox-core does not use today (it hands over v2), which is
+		// why the compromise is stated instead of hidden.
+		RememberOption (pVar->key, FirstValueOf (pVar->value));
+	}
+}
+
+// What to answer for an option this port does not decide itself: the first value
+// of the core's list, or nullptr when the option was never handed over (in which
+// case "false" is the only honest answer, and the core's log will say so).
+static const char *FirstValueForKey (const char *pKey)
+{
+	if (pKey == nullptr)
+	{
+		return nullptr;
+	}
+
+	for (unsigned i = 0; i < s_nOptions; i++)
+	{
+		if (strcmp (s_Options[i].pKey, pKey) == 0)
+		{
+			return s_Options[i].pDefaultValue;
+		}
+	}
+
+	return nullptr;
+}
+
 static bool BareEnvironment (unsigned cmd, void *data)
 {
 	switch (cmd)
@@ -815,6 +1099,16 @@ static bool BareEnvironment (unsigned cmd, void *data)
 	case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
 		// A braced list cannot be assigned to this struct; set the member.
 		static_cast<retro_log_callback *> (data)->log = BareLogCallback;
+
+		// Every line the core writes for the rest of the session depends on this
+		// having been asked for.  The core asks for it only when its `log_method`
+		// option says "frontend" (libretro/src/libretro.cpp:
+		// update_libretro_log_interface()), so the port answers that option in
+		// bare_coreopts.h - and says so here once, because a boot whose core lines
+		// stop halfway down the log is otherwise indistinguishable from a boot
+		// where the emulator died.
+		CLogger::Get ()->Write (FromFrontend, LogNotice,
+			"log interface given to the core: from here every core line reaches this log");
 		return true;
 
 	case RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION:
@@ -843,6 +1137,20 @@ static bool BareEnvironment (unsigned cmd, void *data)
 	case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
 		return true;		// accepted, nothing to do
 
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY:
+		// One of these per option, every time the core delivers its list
+		// (`CoreOptions::updateFrontend()`), with the option's key and a bool -
+		// `retro_core_option_display`, a struct that starts exactly like a
+		// definition and is not one.
+		//
+		// It used to land in `default:` and return false, which was harmless while
+		// nothing else was implemented.  Accepted now, and not stored: there is no
+		// options UI here, so visibility has nothing to do.  The point of the arm
+		// is that this command, and every other one the core sends with a payload,
+		// gets an answer of its own instead of whatever the fallthrough happens to
+		// be - see scripts/hostcheck/envcases_test.cpp.
+		return true;
+
 	case RETRO_ENVIRONMENT_SHUTDOWN:
 		s_bWantsExit = TRUE;
 		return true;
@@ -851,14 +1159,100 @@ static bool BareEnvironment (unsigned cmd, void *data)
 		*static_cast<bool *> (data) = false;
 		return true;
 
-	// Note for the log level: dosbox-core's own default for the "log_level"
-	// option is "debug" (libretro_core_options.cpp), and retro::internal's
-	// log_level starts at RETRO_LOG_DEBUG too (log.cpp).  Since this frontend
-	// answers GET_VARIABLE with false, update_log_verbosity() is never able to
-	// lower it, so the core runs at debug already.  That is why the log
-	// callback in bare_time.cpp sees every message and can put all of them on
-	// screen.  Answering the option properly would LOWER the verbosity.
+	// Note for the log level, and it changed in .85b.  It used to say that this
+	// frontend answered GET_VARIABLE with false, so `update_log_verbosity()` could
+	// never lower the level and the core ran at debug - which is why the log was
+	// full of "RETRO_ENVIRONMENT_GET_VARIABLE failed".  That is no longer true:
+	// options are answered from the core's own list (SET_CORE_OPTIONS*), so
+	// `log_level` now answers "debug" (the core's first value for it, and its
+	// default) and the level stays where it was.  What the log shows is decided on
+	// the frontend side: CKernel::Report(), bare_logtee.h and boot_log=.
+	// The core handing over its option list, oldest interface first: this is
+	// where the values come from (see the block above BareEnvironment).  Answering
+	// "no" here was half of why GET_VARIABLE "failed" ninety times: without the
+	// list there is nothing to answer except the core's own default, applied over
+	// dosbox.conf.
+	case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
+		// The core asks this before every delivery (`updateFrontend()`) to choose
+		// the interface, and **this case did not exist**.  `default:` returned
+		// false, the core's `version` stayed where it initialises it - 0 - and the
+		// core therefore delivered its options through the LEGACY v0 interface
+		// (`updateFrontendV0()`), whose strings are "label; value1|value2".
+		//
+		// That is the shape that has been arriving in this port all along, and why
+		// the value the port answers for an option was never found: v0's `value`
+		// field starts with the option's LABEL, and `FirstValueOf()` splits on ';'
+		// and returns what follows - for a real v2 option the label is before the
+		// semicolon, so the split is right, but the *keys* in that interface are
+		// the ones the core chose for v0 and the defaults are the first value of
+		// each list, not the declared default.  Answering "2" for this command is
+		// what tells the core to use v2, which is the interface this port reads
+		// properly and the one dosbox-core is written for.
+		//
+		// (1 would be the older v1; 0 is what a frontend that answers nothing
+		// gets.  Nothing here negotiates: the port understands all three, and v2
+		// is the one that carries each option's declared default.)
+		*static_cast<unsigned *> (data) = 2;
+		return true;
+
 	case RETRO_ENVIRONMENT_SET_VARIABLES:
+		RememberOptionsLegacy (static_cast<const retro_variable *> (data));
+		return true;
+
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
+		RememberOptionsV1 (static_cast<const retro_core_option_definition *> (data));
+		return true;
+
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
+	{
+		// v1's internationalised twin (54).  dosbox-core sends the v2 one, but the
+		// case costs three lines and the alternative is a silent "false" the day a
+		// core update picks a different interface.
+		const retro_core_options_intl *pOptions =
+			static_cast<const retro_core_options_intl *> (data);
+		if (pOptions == nullptr || pOptions->us == nullptr)
+		{
+			return false;
+		}
+		RememberOptionsV1 (pOptions->us);
+		return true;
+	}
+
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:
+	{
+		const retro_core_options_v2 *pOptions =
+			static_cast<const retro_core_options_v2 *> (data);
+		if (pOptions == nullptr)
+		{
+			return false;
+		}
+		RememberOptionsV2 (pOptions->definitions);
+		return true;
+	}
+
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL:
+	{
+		// The internationalised variant, which is what dosbox-core actually
+		// sends (libretro.cpp, updateFrontend()).  Only the English definitions
+		// are kept: this port has no UI and no language setting, and the values
+		// are the same in both halves.
+		const retro_core_options_v2_intl *pOptions =
+			static_cast<const retro_core_options_v2_intl *> (data);
+		if (pOptions == nullptr)
+		{
+			return false;
+		}
+		// `us` is a retro_core_options_v2* - a {categories, definitions} pair, not
+		// the definitions array itself.  (The compiler said so once, which is why
+		// this comment is here: it is the difference between answering the option
+		// list and reading a struct as if it were another.)
+		if (pOptions->us != nullptr)
+		{
+			RememberOptionsV2 (pOptions->us->definitions);
+		}
+		return true;
+	}
+
 	case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
 		// There is no option UI and nothing ever changes an option at run
 		// time, so "not updated" is the whole truth here.
@@ -879,10 +1273,43 @@ static bool BareEnvironment (unsigned cmd, void *data)
 		// still falls through to the core's default, which is what this port
 		// wants for the other forty.
 		auto *pVar = static_cast<retro_variable *> (data);
-		const char *pValue = bare_coreopts::Lookup (pVar != nullptr ? pVar->key : nullptr);
-		if (pValue == nullptr)
+		if (pVar == nullptr)
 		{
 			return false;
+		}
+
+		// Ours first: the seven options this port decides (cycles, vga_hz, ipx).
+		const char *pValue = bare_coreopts::Lookup (pVar->key);
+
+		// Then the core's own list, which is where every other option gets an
+		// answer the core recognises.  Without this the core logs
+		// "GET_VARIABLE failed" and applies ITS default over dosbox.conf - which
+		// is how `[ipx] ipx=true` was decided to be false in the .85 log even
+		// though C_IPX was 1 and the option was answered here.
+		if (pValue == nullptr)
+		{
+			pValue = FirstValueForKey (pVar->key);
+		}
+
+		if (pValue == nullptr)
+		{
+			// The option was never handed over by SET_CORE_OPTIONS_*, so there
+			// is no value list to choose from.  "false" is the libretro answer
+			// for "no value", and the core will say which key it was - once.
+			return false;
+		}
+
+		// An answer the core cannot match in the option's value list is worth the
+		// same as no answer at all - it logs "Current value for core option ...
+		// not found." and applies its own default.  .86's log has that line 63
+		// times.  When the value comes from bare_coreopts.h it is checked here,
+		// so a wrong entry is one line at boot instead of a silent default.
+		if (bare_coreopts::Lookup (pVar->key) == pValue
+		    && !bare_coreopts::IsAcceptable (pVar->key, pValue))
+		{
+			CLogger::Get ()->Write (FromFrontend, LogWarning,
+				"core option %s: this port answers \"%s\", which the core's list does not have",
+				pVar->key, pValue);
 		}
 
 		pVar->value = pValue;

@@ -28,6 +28,7 @@ Pi 4 family (including the 400 and the CM4) and the Pi 5.
 - [CD and floppy images (`IMGMOUNT`)](#cd-and-floppy-images-imgmount)
 - [Keys](#keys)
 - [The status panel](#the-status-panel)
+- [Network (IPX)](#network-ipx)
 - [How it works](#how-it-works)
 - [Tests](#tests)
 - [Troubleshooting](#troubleshooting)
@@ -440,6 +441,536 @@ Parsed and validated, but not applied yet: it would mean overriding the governor
 which is not in this milestone. Setting anything other than `auto` produces a
 warning in the log.
 
+### `net = dhcp | off`, `ip`, `netmask`, `gateway`  *(new in `.83`)*
+
+The network address, for IPX games (DOOM, Heretic, Warcraft II, ...).
+
+```
+net = dhcp                  # the default: ask the router
+```
+
+or, for a fixed address:
+
+```
+ip      = 192.168.1.50
+netmask = 255.255.255.0
+gateway = 192.168.1.1
+```
+
+| Key | Values | What it does |
+|---|---|---|
+| `net` | `dhcp` (default), `off` | `dhcp` asks for an address; `off` does not bring the network up |
+| `ip` | `a.b.c.d`, each field 0-255 | **an address written here IS the switch**: with `ip` there is no DHCP, and there is no second setting that can contradict it |
+| `netmask` | `a.b.c.d` | optional, only meaningful with `ip` |
+| `gateway` | `a.b.c.d` | optional, only meaningful with `ip` |
+
+There is deliberately no `static = yes` or anything like it: with two switches
+there is a state in which they disagree, and with one there is not.
+
+`netmask` and `gateway` **without `ip`** are not used (there is no address to
+attach them to), and the log says so: `netmask/gateway need an ip = ; using DHCP`.
+
+A line that cannot be read as an address (an extra field, a 256, an empty field)
+**is reported in the log and ignored**, and the card still boots, as with the rest
+of this file. Addresses are four decimal numbers separated by dots; the parser
+validates them in place instead of converting to a 32-bit integer, which is where
+byte-order mistakes get in.
+
+**In `.83` the network is actually started**, and what came of it is one line in
+the boot log:
+
+| Line | What it means |
+|---|---|
+| `net: DHCP 192.168.1.77 up` | the router handed out that address; it is the one IPX will use |
+| `net: fixed 192.168.1.50 up` | the `boot.conf` address, in use |
+| `net: off (net = off in boot.conf)` | you asked for no network |
+| `net: DHCP not up after boot wait; IPX will report no network` | it did not arrive within 3 s; **the boot continues** |
+| `net: cannot initialise the network; continuing without it` | no device at all (no cable, no chip, no firmware) |
+
+The wait is bounded at **3 seconds** and never stops DOS from starting: if the
+network does not arrive in time the port says so and carries on. A boot that hangs
+waiting for a router that is not there is indistinguishable from a dead board,
+which is why it does not happen.
+
+**Ethernet or WLAN is chosen by the card, not by a key**: a `wpa_supplicant.conf`
+in the root means WLAN, anything else means Ethernet (a cable, or a supported USB
+adapter: LAN7800, SMSC951x, the Pi 3/4/5's own CDC-ECM). The consequence worth
+knowing: **a forgotten `wpa_supplicant.conf` makes it try WLAN even with a cable
+plugged in**. WLAN also needs the firmware files in `/firmware/` and a `country=`
+line - see [Network (IPX)](#network-ipx) below.
+
+There is **no fallback to the other device**: one device, one attempt, per boot
+(this changed in `.84`). A second `mNet.Initialize()` after a failed one is not
+safe - it re-enters the device layer and a Pi 4 halts on
+`assert (!m_bInterruptConnected)` (`lib/bcm54213.cpp:670`), which is the red line
+`.83` printed. So if the chosen device does not come up, the log says so and DOS
+starts without a network; deleting `wpa_supplicant.conf` is how you ask for the
+cable.
+
+**The wait is not the same for the two devices, and `.85`'s log is why.** For
+Ethernet the link is up in tens of milliseconds and the boot spends **3 s** at
+most waiting for DHCP. For WLAN it spent **20 s**, because on that board the
+association was still going on long after a 3 s wait had expired:
+
+| `.85` board, wall clock | what the log says |
+|---|---|
+| 3.9 s | `net: device WLAN` and `Setting country code to 'ES'` |
+| 6.9 s | `net: DHCP not up after boot wait` - the old 3 s wait, fired early |
+| 7.9 s | first `Trying to associate` |
+| 19.4 s | `Associated with cc:2d:21:47:e0:81` |
+| 24.9 s | `DISCONNECTED reason=0`, and a second round begins |
+
+So the port said "no network" **twelve seconds before it associated**, and the
+report about it says where the wait stopped: `link is up, DHCP is still asking`
+(the device has a link, the lease has not arrived) or `no link yet` (the
+association has not happened). Both are measured, not guessed:
+`CNetDeviceLayer::IsRunning()` is the device and its link, and
+`CNetSubSystem::IsRunning()` is the DHCP lease on top of it.
+
+The 20 s is a bound, not a schedule, and `.86` cut the case that mattered: the
+wait now ends as soon as the DHCP lease arrives, or two seconds after the link
+comes up (`BARE_NET_DHCP_GRACE_MS`), instead of running to its bound. `.86`'s board
+still waited the full 20 s because the bound was the only exit it had - see the
+`.86` table below. `boot_timing` prints it (`... ms to the network`).
+Why not a longer single wait for both: a 20 s wait for a bare Ethernet board with
+the cable out is 20 s of black screen for nothing, and the two cases are not the
+same case - one is a router that has not answered a request it received, the
+other is a radio that has not finished joining.
+
+### `log_file = off | PATH`  *(new in `.85`)*
+
+Where the boot log is kept, as well as shown.
+
+```
+log_file = SD:/dosbox.log      # the default
+```
+
+| Value | What it does |
+|---|---|
+| `SD:/dosbox.log` (default) | the whole log of the boot, in that file, started empty every boot |
+| `SD:/anything.log` | any path on the card, max 63 characters |
+| `off` | no file: the log stays on the screen (and on tty1) only, as in `.84` |
+
+Why it exists: a line on the screen cannot be grepped, cannot be pasted into a
+report, and is gone at the next reset, and until `.85` the only copy that survived
+was on a USB-TTL cable on the serial pins. The first network test must not need a
+cable, because then one unknown becomes two.
+
+It is **not a second log**. Circle's logger gets a target of the port's, which
+paints the line exactly as before and also hands it to the file - so the file has
+the lines the port never sees otherwise: `genet: MAC address is ...`, the WLAN
+driver's, the card's, and every `Variable ipx::... updated to true`.
+
+`boot_log=` keeps its meaning and does not gain one: it decides what is
+**painted**. A card with `boot_log = off` still gets a complete file.
+
+Cost and the honest limit: the file is buffered (4 KB, flushed when the buffer is
+three quarters full or every 2 s) because one SD write per log line costs frames
+on a Pi emulating a 486. What is still in the buffer when the power is cut is
+lost - so a log that ends in the middle of a sentence is a normal way for it to
+end, and the last lines before a reset are usually there, not always.
+
+### `governor = auto | fixed`  *(new in `.85`)*
+
+Whether the clock may move while the machine runs.
+
+| Value | What it does |
+|---|---|
+| `auto` (default) | the governor's policy: three levels (600 / 1500 / 1800 MHz), up after 2 s of frames over budget, down after 10-15 s of comfortable ones, with the temperature veto |
+| `fixed` | the top level, set once at boot, and nothing moves it afterwards |
+
+`fixed` is for **measuring**, not for playing. A frame time taken while the clock
+is climbing is a frame time of an unknown clock, and `.85`'s log is exactly that
+shape: the governor sat at 1800 MHz printing `busy over14286us` for a whole
+session and never printed `comf`, so the budget was never met and the clock never
+came down - which is either a frame that is genuinely too slow or a governor that
+cannot see the frames it needs to. `fixed` removes the second possibility, and
+only then is the first one measurable.
+
+It does not raise the ceiling: that is
+[`cpu_max_mhz`](#cpu_max_mhz--new-in-84).
+
+### `boot_timing = on | off`  *(new in `.85`)*
+
+One line at the end of the boot with what each phase cost.
+
+```
+boot: 6921 ms to the network, 8033 ms to the first frame, 1112 ms for the rest of the setup
+```
+
+Three numbers, because they answer the only question that line has ever been
+asked. On the first board that printed it, the first frame took 8.0 s and 5.95 s
+of it was the 7.4 MB SoundFont being read from the SD card at 1.2 MB/s - a figure
+nobody had, in a boot everybody called slow. `off` suppresses the line; the
+clocks cost two reads.
+
+```diff
+- governor = auto        # .84: n/a
++ governor = auto        # .85: auto | fixed
++ boot_timing = on       # .85: one line per boot, what each phase cost
+```
+
+### .90: la prueba de `boot_log=quiet` refutó la hipótesis y encontró el culpable
+
+Con `boot_log=quiet` el arranque **no se aceleró: se hizo más lento**. Mismo
+`.89b`, misma tarjeta, mismo fichero:
+
+| | `auto` (log 4) | `quiet` (log 5) |
+|---|---|---|
+| SoundFont | 34.58 → 35.68 = **1.10 s** | 34.16 → 48.16 = **14.00 s** |
+| SF2 leído | `8.1 MB/s, 929 ms SD` | `3.1 MB/s, 2436 ms SD (plain)` |
+| `first frame` | 36.23 s | **48.23 s** |
+| mensaje | `MIDI: loaded …` | `emmc: error sending CMD18` ×2, `Giving up` |
+
+Así que **pintar líneas no era el problema** (esa teoría queda cerrada) y el
+hueco grande de este arranque es **lectura de tarjeta fallando**:
+
+```
+39.97 emmc: error sending CMD18            (5.81 s desde "Found midi soundfont")
+39.97 emmc: Retrying        error = 00010000
+44.97 emmc: error sending CMD18            (5.00 s más)
+44.97 emmc: Giving up
+44.97 core: MIDI: SF2 read stopped at 6400 of 7405 KB (errno 5)
+45.07 core: MIDI: block reader failed, retrying the plain way
+48.16 core: SF2 7405 KB: 3.1 MB/s, 2436 ms SD, 120 ms tsf (plain)
+```
+
+Todo ese tiempo lo cobra Circle en `emmc` (dos esperas de 5 s) y el lector del
+puerto es el que lo paga: bloque de 64 KB → EIO → **dos reintentos en trozos de
+4 KB, que también fallaron** → sendero plano, que sí terminó. El lector no está
+mal: reintenta en trozos 16 veces más pequeños, que era la lección de `.79c`.
+
+**Y ahora lo que el log dice y el `dosbox.conf` del repo no:** se leyó un
+SoundFont de 7 MB. En este árbol `midi_stub.cpp` sale por `return` **antes** de
+tocar el fichero si `mpu401` es `none|off|false`, y el `.conf` del repo dice
+`mpu401=none` → **la tarjeta tiene otro `[midi] mpu401`**, y es la razón de que
+este arranque lea un fichero de 7 MB y falle dos veces en la tarjeta.
+
+Que el `.conf` del repo no sea el de la placa **se demuestra con este mismo log**,
+sin suponer: `[sd] fullscreen=false` y `output=surface` en el archivo del repo, y
+las dos primeras líneas del log son `dosbox: display: 1280x720 from cmdline.txt`
+y `video: Display 1280x720`. **Por medir cuál es el valor de `mpu401` en la
+tarjeta** — el `.90` imprime ahora `MIDI: [midi] mpu401=… midiconfig=…` en cada
+inicialización de la sección, porque hasta hoy ningún log lo decía.
+
+**Los dos warnings eran reales y son de este puerto** (`.90`):
+
+1. `envcases_test.cpp:133`: `||` liga más flojo que `&&`, así que
+   `SET_CORE_OPTIONS_DISPLAY` se estaba juzgando como si llevara lista de
+   definiciones — exactamente la corrupción que ese test existe para cazar. Lo
+   cazó `-Wparentheses`, no el test.
+2. `bare_time.cpp:480` (y su copia gemela 328, en `BareLog()`): el idioma
+   `strncpy (dst, src, sizeof - 1)` es correcto pero todo compilador tiene que
+   avisar de él. Sustituido por `memcpy` + terminador explícito.
+
+### .89b: dónde está «compile time» y por qué hay consola antes del fichero
+
+**Fuente del texto, cerrada.** No es del puerto. Es de la clase base de
+circle-stdlib:
+
+```
+include/circle_stdlib_app.h:210   mLogger.Write (GetKernelName (), LogNotice,
+                                       "Compile time: " __DATE__ " " __TIME__);
+```
+
+`GetKernelName()` es el nombre que el puerto pasa a su base: `"dosbox"` - por eso
+sale `dosbox: Compile time: …` (no lo puede escribir ningún `test/` de Circle,
+que usan su propio módulo). Y la línea está **después** de `CGlueStdioInit()`, que
+es lo que inicializa newlib: **el puerto no puede escribir nada hasta esa línea**.
+La primera línea del fichero de log no puede ser anterior; el «logger: Circle …
+started» de la pantalla sí, porque lo escribe Circle.
+
+**Por qué la pausa es después de esa línea y no en ella.** Todo lo que sigue
+hasta `net: device WLAN` (3.88) tarda ~0.7 s y lo que hay entre medias está
+medido: leer `boot.conf`, abrir el log (3.17), calibrar el reloj (3.19), arrancar
+la WLAN (3.33 → 3.86: chip, firmware, MAC). Es en la impresión en pantalla. La
+sospecha concreta, **por medir**: `Report()` escribe en la consola de Circle vía
+`CLogger`, y la consola se está usando *a la vez* por otra ruta mientras el
+núcleo vuelca su log. Medible sin instrumentar nada: `boot_log=quiet` en
+`boot.conf` (ver abajo).
+
+**Prueba que no necesita código nuevo**, y que hay que hacer antes de tocar nada:
+`boot_log` ya existe y ya está en la tarjeta (`sd/boot.conf:54`, hoy
+`boot_log = auto`). Ponerlo en `quiet` y arrancar:
+
+```
+boot_log = quiet        # sd/boot.conf
+```
+
+`quiet` deja en pantalla sólo las líneas del puerto y quita las del núcleo
+(`bare_env.h:423` y `bare_time.cpp:360`: `boot_log=` decide **lo que se pinta**, no
+lo que se guarda - el fichero sigue completo). Si con la impresión recortada
+desaparece el hueco largo, el tiempo se va en pintar líneas y no en arrancar, y la
+siguiente medida es cuánto tarda una línea en pintarse. Si el hueco sigue igual
+- 25 s de 3.9 a 26 -, esta teoría cae entera y no hay que buscar más por ahí.
+
+**Y el detalle que explica por qué los logs anteriores no podían responder esto:**
+`.89b` es el primer log con el banner `log opened (BM-DOS 2026-11-13.89b)`. Los
+`.86` no lo tienen, así que no se sabe qué build los escribió - y de ahí venía la
+mitad de las dudas de estas rondas.
+
+### .89b: la WLAN asocia y nunca completa (y por eso el gate sigue cerrado)
+
+El `.89b` midió una cosa que ningún log anterior había dejado ver: **no hay ni una
+línea `CTRL-EVENT-CONNECTED` ni de handshake en 84 segundos**, y sí cuatro
+`Associated with` seguidos de `CTRL-EVENT-DISCONNECTED … reason=0` a los ~6 s:
+
+```
+23.74  Associated with cc:2d:21:47:e0:91
+29.71  CTRL-EVENT-DISCONNECTED bssid=…:91 reason=0
+33.55  Trying to associate with …:89        (y a las 38.27, asociada; 43.42, fuera)
+```
+
+Eso cierra la cadena entera: `IsConnected()` es `wpa_state == WPA_COMPLETED`
+(`main_circle.cpp:28`), o sea el final del 4-way handshake; sin handshake no hay
+gate, no hay cliente DHCP y la espera del arranque sólo puede terminar por reloj.
+La espera del `.89b` fue de **30.00 s exactos** (3.88 → 33.88): el techo nuevo,
+no un fallo de medida.
+
+**Dos correcciones de `.89` que este log obligó a hacer, las dos por no haber
+abierto la fuente:**
+
+1. `mWLAN.RegisterConnectedProvider(&CWPASupplicant::IsConnected)` **no compila**:
+   `IsConnected()` es `private` en hostap @`966cab4a` (`wpasupplicant.h:29`), y el
+   registro ya lo hace `CWPASupplicant::Initialize()` por dentro
+   (`wpasupplicant.cpp:47`). Retirado. `check-init-order` ahora falla si vuelve.
+2. «El proveedor no se registraba nunca» era falso. Lo que faltaba no era el
+   registro sino el handshake. `netgate_test.cpp` modela la cadena real
+   (`IsConnected` → `wpa_supplicant_is_connected` → `wpa_state == WPA_COMPLETED`) y
+   fija que **asociado no basta**.
+
+**Lo que sigue abierto, y no se toca desde el puerto:** por qué no completa el
+handshake. El `.89b` trae el detalle de por qué faltaba el log que hacía falta para
+verlo: el núcleo tomaba el log y el puerto lo recuperó en `.89` (`log_method`), y
+ahora se ven las líneas del supplicant en el fichero por primera vez. La siguiente
+medida que hay que pedirle al supplicant es su nivel de log (`wpa_debug_level`,
+`main_circle.cpp:44`, hoy `MSG_INFO`), porque el motivo del deauth lo imprime el
+driver en `MSG_DEBUG` - y eso sí es un cambio en `hostap`, no en este puerto.
+
+### Lo que encontró el turno de `.89`: la clave lleva prefijo
+
+El `.88` dejó `ipx` como pregunta abierta. La respuesta estaba en una línea del
+núcleo, no en el puerto:
+
+```
+libretro/src/libretro_core_options.cpp   CoreOptions core_options { "dosbox_core_", ... }
+libretro/src/CoreOptions.h                options_map_[option.key()] = &option;      // "ipx"
+                                          option.setKey(key_prefix_ + option.key()); // "dosbox_core_ipx"
+libretro/src/CoreOptions.cpp              retro_variable var{option->key().c_str(), ...}  // la LARGA
+```
+
+**El núcleo pregunta por `dosbox_core_ipx`.** El puerto tenía `ipx` en su tabla,
+`strcmp` no coincidía nunca, así que su respuesta no se usaba nunca y el núcleo
+aplicaba su propio `false` - sin una sola línea de error, porque `GET_VARIABLE`
+sí se contestaba (con otro valor) y `operator[]` sólo avisa cuando el valor no
+está en la lista o cuando el comando devuelve false. Los mensajes de error del
+núcleo imprimen la clave **corta** (el argumento de la llamada), y de ahí que
+todos los logs de este proyecto digan `ipx` y nunca `dosbox_core_ipx`.
+
+Medido, no deducido: `.88` tiene **cero** `dosbox_core_` y **cero** errores para
+cualquiera de las siete opciones que contesta el puerto, y aun así `ipx` salió
+`false`. Arreglado en el origen: `Lookup()` (y `IsAcceptable()`) quitan el
+prefijo en un solo sitio, así que la tabla sigue escrita con los nombres del
+núcleo. `check-coreopts` tiene ahora `TestKeyPrefix` con seis casos.
+
+**Cómo se comprueba en la placa, sin interpretar el silencio del log:** en el
+prompt de DOS, `IPXNET`. En `src/hardware/ipx.cpp` el comando se crea *dentro*
+del constructor del módulo y **después** del `if (!section->Get_bool("ipx")) return;`,
+así que con IPX apagado no existe `IPXNET.COM` y DOS contesta "bad command"; con
+IPX encendido imprime su ayuda. Una línea tecleada.
+
+### Lo que encontró el turno de `.89`: el gate de la red estaba cerrado
+
+El `.88` esperó 20.00 s exactos y terminó con `no link yet: DHCP has not been
+asked` **60 ms después** de `wpa: Associated with ...`. El puerto decía la verdad:
+sus entradas nunca iban a cambiar. La cadena, en Circle @ `7a81e1b4`:
+
+```
+lib/net/netdevlayer.cpp        IsRunning()   = m_pDevice && m_pDevice->IsLinkUp()
+addon/wlan/bcm4343.cpp         IsLinkUp()    = m_bOpenNet ? m_bLinkUp
+                                               : m_pIsConnected ? (*m_pIsConnected)()
+                                               : FALSE
+lib/net/netsubsystem.cpp       Process()     crea CDHCPClient sólo `if (NetDevLayer.IsRunning())`
+                               IsRunning()   = NetDevLayer.IsRunning() && ... && lease
+```
+
+`m_bOpenNet` sólo lo ponen `JoinOpenNet()`/`CreateOpenNet()` (rutas de punto de
+acceso, que este puerto no usa) y `m_pIsConnected` sólo lo pone
+`RegisterConnectedProvider()`, **que nada llamaba**. Con eso, en WLAN:
+`IsLinkUp()` FALSE siempre → el cliente DHCP no se crea nunca → `IsRunning()`
+FALSE siempre → el bucle sólo puede salir por reloj. `DHCP has not been asked`
+era literal.
+
+Arreglado en el origen: el puerto registra `&CWPASupplicant::IsConnected`
+(estática que existe para esto, hostap@`966cab4a`) antes de arrancar el
+supplicant. Y eso obliga a un segundo número: **`BARE_NET_JOIN_WAIT_MS` 20 s →
+30 s**, porque en el `.88` la asociación que funciona terminó a los 23.82 s
+(7.55 → 16.22 desconexión, lista de ignorados de 10 s → 20.10 → 23.82), así que
+un techo de 20 s habría cortado **antes** de que existiera el enlace.
+
+`make check-netgate` es nuevo y fija esto: las tres funciones de Circle
+anteriores como modelo, con fichero y línea en el comentario. Reproduce el `.88`
+(1000 vueltas sin que nada se ponga en marcha) y demuestra qué hace falta para
+que el bucle salga por red. `check-init-order` comprueba además que el registro
+está **antes** del bucle.
+
+**Lo que este turno NO puede afirmar, y no afirma:** que el `.86` imprimiera
+`link is up, DHCP is still asking`. Nunca pudo salir de estas entradas, y hay una
+segunda razón independiente: esa línea es del puerto, y en el log `.86` no hay
+ninguna línea del puerto después de 25.75 s porque el núcleo se había llevado el
+log (ver `log_method`). **Por medir**: qué build escribió ese log (los `.86` no
+llevan banner `log opened`; el banner empieza en `.88`).
+
+### What `.88`'s log showed
+
+The first log from a build with the option list working, and it answered the
+previous round's open question before anything else.
+
+| In the log | Measured | State |
+|---|---|---|
+| `Current value for core option "X" not found.` | **132 in `.86`, 0 here** | **closed**: answering `GET_CORE_OPTIONS_VERSION` with 2 was the cause, as suspected and now measured |
+| `Variable ipx::ipx updated to false.` | still `.86`'s open question | **open, and now a short list** (below) |
+| `RETRO_ENVIRONMENT_GET_VARIABLE failed` for `joystick_force_2axis` and `emulated_mouse_deadzone` - and only those two | the only keys the core puts inside that table's *first* category | **open**: see below |
+| `boot: 23899 ms to the network` | this build still has the `.86` wait; `BARE_NET_DHCP_GRACE_MS` is in `.88` but the wait still ran to its bound because the link never came up (see the association lines: `wifi join: failed`, then a 3.6 s association at the end) | **fixed in `.89`**, needs a board run |
+| the core's lines stop being mixed with the port's two lines after the SoundFont loads | `log_method` started resolving as `"frontend"` (the core's default), so the core stopped using this port's log callback | **fixed in `.89`**: the port answers `log_method = frontend` itself and says one line when it hands the interface over |
+
+**Two lines about `.88` that are worth keeping.** First, `.88` did what it
+promised: the 132 lines are gone. Second, fixing that *changed what the core does*,
+which is why the next symptom was new: with every option resolving,
+`log_method` resolved to its default `"frontend"` and the core took the log away
+from the port. That is the general shape of this kind of work - a frontend and a
+core negotiate, and every answer the frontend starts giving changes the core's
+behaviour somewhere else. It is also why `log_method` is now answered explicitly
+rather than left to a default.
+
+**The two options that still fail** are the two inside the whole-`CoreOptions`
+table's first category, so a reviewer will look at the category code. The port
+does now walk the categories array as well as the definitions array (a v2 delivery
+is two arrays and only one of them was being read), but **that is not confirmed to
+be the cause of these two**: if it were, the other category options would fail too,
+and the log does not show that. What the log shows is two failures and no
+explanation for the asymmetry, and the next board log is what will say whether
+walking the categories was enough.
+
+**About the "Compile time" line on the screen.** It is **not in the port** - there
+is no such string anywhere in `src/`, and it is not in the `.88` log file either,
+while every line around it is. So it is printed by something outside the port,
+after the log file starts (the file's first line is at 3.17 s, later than the line
+on screen), and nothing more can be said about it without the text's exact source.
+**Por medir.** What is certain from the file: the whole boot up to `first frame...`
+takes 26.2 s and the file accounts for it line by line; there is no unnamed gap in
+it. The screen shows a gap after that line because the *next* port line is
+`net: DHCP not up ...` at 23.88 s, i.e. the 20 s wait - which is the same pause as
+the previous round, in a build that still has the `.86` wait.
+
+### What the second `.86` log showed
+
+Same build as the table below (the banner says `2026-11-13.86`), different boot:
+this one remembered the access point on 5 GHz, missed, and lost both attempts.
+
+| In the log | Measured | What it means |
+|---|---|---|
+| the 20 s wait again (`3.95 s` -> `23.88 s`), `boot: 23899 ms to the network` | the build is `.86`: nothing of `.87` is in it | **needs the new build**: `.87` ends the wait on the lease or 2 s after the link |
+| `00:00:23.71 wlan: wifi join: failed` + `Association request to the driver failed` | the association itself failed, 3.6 s after it started | **a condition of this boot**, not a regression: the wait was running to its bound anyway, exactly as in the previous log where the association *succeeded* at 23.7 s |
+| no `frontend: core option ...` lines, 132 `Current value for core option "X" not found.` | same as the previous boot | **addressed in `.87`** - and this is the log that showed *why*: `RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION` was never answered, so the core delivered its options through the **legacy v0** interface |
+
+**Why the option list's answer never matched, now with a cause instead of a
+description.** `CoreOptions::updateFrontend()` asks
+`RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION` before each delivery and picks the
+interface from the answer. The port had no case for it, `default:` returned false,
+the core's `version` stayed at 0 - and v0 is the `"label; value1|value2"` format:
+its "value" begins with the option's **label**, its default is the first of the
+list rather than the declared default, and the keys are the ones chosen for that
+older interface. Every "not found" in this log is downstream of that one missing
+answer. `.87` answers **2**.
+
+**About the cut at the end, and about what the user did not see on screen.** The
+log ends mid-word (`... for core option "`) in both boots, always in the same
+place: the option list. That is not the emulator stopping - it is the log file's
+4 KB buffer being lost when the power was cut, and the tail is the part that was
+never flushed (documented since `.85`). `Ctrl+F9` does flush; the flush happens on
+the way out, so a log that ends exactly at the last line printed before the
+shutdown is a log that was flushed correctly, and one that ends in the middle of a
+sentence is the opposite. Neither of these two ends at a shutdown line.
+
+**One thing that is NOT in any log here, and would be:** `IPXNET CONNECT` prints
+`Timeout connecting to server at <ip>` after 5 s if the tunnel server does not
+answer, so a user who tried it would have a line saying so. There is no such line,
+so this boot did not reach a connection attempt - which matches "DOS booted and a
+game ran". (When it *is* tried, that timeout is measured with DOSBox's *fake*
+clock: `fakeGetTicks()` is `steady_clock` **plus every fake sleep**, and
+`CALLBACK_Idle()` in that loop makes the offset grow, so the "5 s" can arrive after
+a few thousand iterations of real work. Measured on the pin's own code. That is
+the next thing to look at when IPX is tried, not before.)
+
+### What `.86`'s boot log showed
+
+The second log with a file on the card, and the first from a build of `.86`. It
+answered the question it was asked ("why the pause before DOS now") and found two
+things nobody was looking for.
+
+| In the log | Measured | State |
+|---|---|---|
+| a **20 s pause** between `net: device WLAN` (3.9 s) and the first BM-DOS line (23.9 s), where `.85` was 3 s | `boot: 23899 ms to the network` - the wait itself, not a timeout inside Circle | **fixed**: the wait now ends on the DHCP lease, or 2 s after the link comes up, instead of lingering to its bound |
+| `no link yet` printed **150 ms after** `Associated with cc:2d:21:47:e0:91` | the old wait ended on an edge, and the link had just come up | **fixed**: the sentence is read at the moment it is written, and the wait has a grace for the lease (`BARE_NET_DHCP_GRACE_MS`) |
+| `Variable ipx::ipx updated to false` with `ipx=true` answered | the core's value list starts at `true` but its **default** is `false`, and the answer did not match either | **fixed**: the option table answers the core's declared default, and every answer is checked against the core's own list before it is given |
+| **132** `Current value for core option "X" not found.` lines, 63 distinct options | the frontend's table of the core's options is stale: the core hands over its list hundreds of times per boot, rebuilding the strings it points at, and the port kept the pointers | **addressed** (see below); the *stale strings* are documented and `check-optionlifetime` holds the rule |
+| `SF2 7405 KB: 8.1 MB/s, 930 ms SD, 119 ms tsf` | the SoundFont breakdown that `.85` could not give | **closed**: 930 ms of card at 8.1 MB/s, not 5.9 s at 1.2 MB/s. Same file, different card read path |
+| no blank lines after core lines, no duplicated Ctrl+F11 lines | `.85b`'s two fixes | **confirmed on the board** |
+
+**What is still not explained**, stated as such: the 132 lines are gone from a
+number the port can attribute. The core reads its option table over and over
+(`updateFrontend()` is called from `sync_core_opts_to_conf()`, once per option
+applied), and it clears and refills the `std::vector` the definitions live in - so
+the `const char *` values handed to a frontend are only valid during the call.
+The port now copies every string it keeps, which is the part that can be proved
+(`check-optionlifetime` proves it with the core's own data model). Whether the 132
+misses of `.86` were caused by that, by the ipx-style `first value != default`
+mistake, or by an interface the core expects and this port does not implement is
+**not established**, and the next board log is what will say: the port now prints
+`frontend: core option X: this port answers "...", which the core's list does not
+have` when its own answer is wrong, so the next log separates the two cases.
+
+### What `.85`'s boot log said, and what is still open
+
+The first log with a file on the card was 551 lines from a Pi 4 with the WLAN
+dongle. Every item below was read out of that file, checked against Circle's or
+the core's source, and then either fixed or written down as measured-but-not-
+explained. Nothing here is a guess.
+
+| In the log | Traced to | State |
+|---|---|---|
+| an empty line after **every** core line (212 of 551) | `libretro/src/log.h`: the callback is handed `"%s\n"`, and Circle's logger adds a newline too | **fixed**: the port strips the core's trailing newline |
+| every Ctrl+F11 prints the same sentence twice, 5 ms apart, as `dosbox: CPU speed: fixed 16001 cycles.` and then `CPU speed: fixed 16001 cycles.` | `showOsdImpl()` (`libretro/src/libretro_message.cpp`) puts the message on the OSD **and** writes it to the log, and its callers had already written it with `LOG_MSG`, which arrives as `dosbox: <text>` | **fixed where it is produced**: `patches/dosbox-core/0005-osd-does-not-log.patch` adds `showOsdQuiet()` (OSD, no log write) and the five `__LIBRETRO__` call sites in `cpu.cpp` and `drives.cpp` use it. A time-window filter in the port was tried first and **removed** - it hid the duplication instead of removing it |
+| `net: DHCP not up after boot wait` at 6.9 s, but the association happens at 19.4 s | one 3 s wait used for both devices | **fixed**: 20 s for WLAN, 3 s for Ethernet, and the report says where it stopped |
+| `genet: MAC address is ...` printed on a boot that uses WLAN | `CNetDeviceLayer::Initialize()` calls `m_Bcm54213.Initialize()` on a Pi 4 **before** it looks at `m_DeviceType`, so the Ethernet driver initialises and announces itself either way | **understood, not fixed**: it is Circle's initialisation order, one line per boot (the acceptance criterion holds - *one* line), and silencing it means patching the pinned tree |
+| nothing in the boot says where the 8 s went | - | **fixed**: `boot_timing = on` prints it; 5.95 s of it was the 7.4 MB SoundFont read at 1.2 MB/s |
+| `pace: ... the pacer is not working` with 38 frames/s against a 14.3 ms budget | the sentence was the same for two different faults | **fixed**: the wording follows the measurement - over budget is "the machine is not keeping up" |
+| `fixed 1000 cycles.` rising by exactly 2000 to `32001` over 17 s | each step is one event, and Ctrl+F11 is 2000 per press (the port's own help line says so) | **measured, not explained**: it is one key being held down, but the log does not say who pressed it. Por medir |
+| the governor stayed at 1800 MHz printing `busy over14286us` and never `comf` | - | **open**: either the frames really are over budget or the governor cannot see them. `governor = fixed` exists to separate the two |
+| WLAN associates at 19.4 s, drops at 24.9 s, associates again at 34.8 s, drops at 40.2 s | - | **open**: Circle's `DISCONNECTED reason=0`, and the reason is in the dongle's firmware, not in the log. Por medir |
+
+### Patches to the core
+
+`patches/dosbox-core/` is applied by every build (`make core-patch`), because a
+patch that exists and a patch that is in the binary are two different things.
+`make check-host` also **applies them first** and then checks (`check-core-patch`):
+a fresh checkout is a normal state, not a failure, and the answer to "the tree
+does not carry the patches" is to carry them.
+
+| Patch | What it changes, and why |
+|---|---|
+| `0001-imgmount-read-contiguous-sectors` | one `read()` per contiguous run instead of one 2048-byte sector at a time |
+| `0002-shell-copy-64k-buffer` | the COPY buffer is 64 KB |
+| `0003-drive-iso-read-runs` | the ISO driver asks for a run, not a sector |
+| `0004-drive-local-real-free-space` | free space comes from the real filesystem |
+| `0005-osd-does-not-log` | **new in `.85`**: the OSD stops writing to the log, and the five call sites that need a log line ask for it. The duplicate Ctrl+F11 lines came from here |
+
+The rule for adding one: it fixes a **cause**, and it leaves the log and the
+behaviour of DOSBox as DOSBox means them. A filter in the port that hides a
+duplicate is not on this list, and the one that used to be is recorded in
+`scripts/hostcheck/corelines_test.cpp` so it does not come back.
+
 ### What is deliberately *not* in `boot.conf`
 
 * **The frame rate.** The core announces the refresh rate of its own video mode
@@ -825,6 +1356,239 @@ changing, which is a fault worth reporting.
 device's queue in hardware frames. Constants are normal. A `drop` that climbs
 continuously while the sound stutters is not.
 
+## Network (IPX)
+
+IPX is what DOS games used to play over a network: DOOM, Heretic, Hexen, Warcraft
+II, Duke Nukem 3D. This section says exactly how far it is, so that nothing read
+here is mistaken for something that works.
+
+**State in `.85`, in one table, and the third row is the honest one:**
+
+| Piece | State |
+|---|---|
+| `boot.conf` network keys (`net`, `ip`, `netmask`, `gateway`) | **done**, 33 cases in `make check-bootconf` |
+| the network starts, one device, one attempt, 3 s bound, one log line | **done**, `make check-net`, and seen on a board |
+| the `SDL_net` layer the IPX tunnel calls (`src/platform/bare_sdlnet.*`) | **written and green on the host**: `make check-sdlnet` (21 cases) *and* the real `ipx.cpp` + `ipxserver.cpp` compiled against it |
+| `C_IPX=1`, `ipx.cpp`/`ipxserver.cpp` in the image, the `ipx` core option answered `true` | **in the tree**, but **not yet seen on a board** |
+| `IPXNET` + `IPXSETUP.EXE` between two machines | **not tested yet**; that is the next board session |
+
+**What `.84` changed about the start of the network**, because it is the thing that
+used to hang: the port no longer inherits the *network* half of circle-stdlib. It
+calls `CStdlibAppStdio::Initialize()` - screen, USB, FatFs, newlib, and no network -
+then reads `boot.conf`, then brings the network up itself with exactly one
+`mNet.Initialize (FALSE)` and a **bounded** wait of 3 s. Both methods of
+`CStdlibAppNetwork` start the network, which is what made `.83` start it twice and
+print `genet: MAC address is ...` twice; and its wait is unbounded, which on a
+card with no cable is a blank screen for ever.
+
+**One device, one attempt**, chosen by whether `wpa_supplicant.conf` is on the
+card. There is no fallback to the other device: a second `mNet.Initialize()` after
+a failed one re-enters the device layer, and on a Pi 4 a device whose init got as
+far as connecting its interrupt asserts -
+
+```
+assert (!m_bInterruptConnected);        (lib/bcm54213.cpp:670)
+```
+
+- which is the red line `.83` printed. If the chosen device does not come up, the
+log says so and DOS starts without a network; deleting `wpa_supplicant.conf` is how
+you ask for the cable.
+
+**How to check what works, without a board in front of you**: the `net:` line at
+boot. If it says `up` with an address, Circle's stack is working and the rest of
+IPX has something to build on. If it says `not up`, the problem is a cable, a
+router or a `wpa_supplicant.conf` - and it is said before DOS starts, not from
+inside a game. Two lines, always:
+
+```
+net: device Ethernet
+net: DHCP 192.168.1.77 up
+```
+
+**And `SD:/dosbox.log` has the whole boot in it** (new in `.85`, see
+[`log_file`](#log_file--off--path--new-in-85)), which is what makes that test
+possible without a USB-TTL cable on the serial pins.
+
+**The `SDL_net` layer, and what it is.** DOSBox's IPX does not talk to hardware, it
+talks to `SDL_net`, and Circle does not have it. `src/platform/bare_sdlnet.cpp`
+implements the calls the tunnel actually makes on top of Circle's `CSocket`; the
+`SDL_net.h` the core includes is `src/dosbox-stub/SDL_net.h`, which does nothing but
+point at that layer. It is compiled twice on purpose - against Circle in the image,
+and on the host against stand-ins - and `make check-sdlnet` checks two things: 21
+cases of behaviour (byte order of `IPaddress.host`, `NULL`/`"localhost"` meaning
+"me", `Send` vs. `SendTo`, `Recv` never blocking) and that the **real** `ipx.cpp`
+and `ipxserver.cpp` of the pinned core compile with `C_IPX=1` against it, with all
+**11** functions they call defined.
+
+**Corrected from source (it was my assumption in `IPX-TANDA-B-DISENO.md`)**: the
+design note said the tunnel needed `select()` and about 24 calls to 15 `SDL_net`
+functions. Counted on the **live** code (comments stripped) at `7bcf083`: **41 calls
+in `ipx.cpp` + 17 in `ipxserver.cpp` = 58**, and the functions that are actually
+called are **11**: `Init`, `GetError`, `ResolveHost`, `Read16`, `Write16`,
+`Write32`, `UDP_Open`, `UDP_Bind`, `UDP_Send`, `UDP_Recv`, `UDP_Close`.
+**`select()` does not appear**: the only socket-set references are inside a
+commented-out block (`ipxserver.cpp`, `closeSocket`) or are just a declaration, and
+the `TCP_*` calls are commented out too (`ipx.cpp:766`). That makes the layer
+smaller than the note claimed, not optional.
+
+**Why the option has to be answered by the frontend and not by `dosbox.conf`**, for
+the record, because the trap looks like a misconfiguration: DOSBox-core's IPX looks
+at `[ipx] ipx`, which only exists when the core is built with `C_IPX`, and libretro
+writes the option's value from the frontend *over* the .conf file. With `C_IPX=1`
+and no answer from the frontend, the core would log
+`Variable ipx::ipx updated to false` and there would be no INT 7Ah no matter what
+the card says. So the port answers `"true"` (`src/platform/bare_coreopts.h`) and
+`sd/dosbox.conf` carries the `[ipx] ipx=true` line that matches it.
+
+**Using it, once it is on a board**: `IPXNET.COM` is registered by the core when IPX
+starts (there is no file to copy). Inside DOS:
+
+```
+IPXNET STARTSERVER             this machine hosts, UDP port 213, and joins itself
+IPXNET CONNECT 192.168.1.50    the others join the host (port 213 by default)
+IPXNET STATUS                  what this session is connected to
+IPXNET PING                    who else is there, and the round trip
+```
+
+then the game's own network setup (DOOM: `IPXSETUP.EXE`) and start a multiplayer
+game. It is **DOSBox-to-DOSBox**: a real MS-DOS PC with Novell IPX speaks IPX over
+Ethernet 802.3 on the wire, and this port has no bridge for that.
+
+**WLAN: the exact file, and which networks it accepts.** The port invents no
+format: the file is read by the `wpa_supplicant` from hostap that Circle packages,
+with its usual parser. What follows comes from that code, not from habit.
+
+### `wpa_supplicant.conf`, in the root of the card
+
+```
+country=ES
+
+network={
+        ssid="my-network"
+        psk="my-password"
+        proto=WPA2
+        key_mgmt=WPA-PSK
+}
+```
+
+* **`country=` stands alone, outside the block** (it is a global key). Two-letter ISO
+  code. Without it the supplicant **never sets the country on the driver**: Circle
+  only calls `set_country` when two letters were given (`wpa_supplicant.c`), and the
+  driver rejects an invalid code with `Invalid country code` (`driver_circle.cpp`).
+  Circle's own README: "the alpha2 ISO/IEC code of the country ... must be set too".
+* **`network={ ... }`**: the opening brace on the same line, `network={` - that is
+  the string the parser looks for (`config_file.c`). One key per line inside.
+* `#` starts a comment **except inside quotes** (`utils/config.c`,
+  `wpa_config_get_line`): a password with `#` in it is safe.
+* `ssid` and `psk` in quotes. A `psk` of 8 to 63 characters is a passphrase; exactly
+  64 hex digits are read as the already-derived key.
+* **Hidden SSID**: add `scan_ssid=1` inside the block (it is in Circle's release
+  notes).
+* Several `network={ }` blocks are allowed; `priority=` and what is in range decide.
+
+### The WLAN chip firmware: which one is yours, and where it comes from
+
+The Pi's WLAN chip **does not hold its firmware**: it asks for it over SDIO at boot
+and Circle uploads it into the chip's RAM. Circle does not compile it into the
+kernel, so it has to sit on the card, in `/firmware/`. And **the file name depends
+on the chip, not on the board being "a Raspberry Pi"**:
+
+| Chip (id) | Files | Boards |
+|---|---|---|
+| BCM43430 rev 1 | `brcmfmac43430-sdio.bin/.txt/.clm_blob` | early Pi 3, Zero W |
+| BCM43430 rev 2 (=43436) | `brcmfmac43436-sdio.bin/.txt/.clm_blob` | Pi 3 B+, some Zero 2 W |
+| BCM43455 rev 6 | `brcmfmac43455-sdio.bin/.txt/.clm_blob` | Pi 3 B+, Pi 4 B, **Pi 400** |
+| BCM43455 rev 9 (=43456) | **`brcmfmac43456-sdio.bin/.txt/.clm_blob`** | **recent Pi 400, CM4** |
+| BCM43455 on the Pi 5 | `brcmfmac43455-sdio.raspberrypi,5-model-b.*` | Pi 5 |
+
+That table is not from memory: it is the `firmware[]` array in Circle's own
+`ether4330.c`, which pairs `chipid`+`chiprev` with the file name, and the log shows
+the first three lines of the choice:
+
+```
+wlan: ether4330: chip 0x4345 rev 9 type 1        <- chip 43455, rev 9 -> 43456
+wlan: File: SD:/firmware/brcmfmac43456-sdio.bin
+wlan: File does not exist
+```
+
+That first line is data, not a label: `chip 0x4345 rev 9` **is** the key that picks
+`43456`. A Pi 400 with `rev 6` would ask for `brcmfmac43455-sdio.bin`, which is why
+copying "the Pi 4 ones" without reading the log does not work.
+
+Where to get them, in order:
+
+1. **From Circle itself**: run `make` in `addon/wlan/firmware`. Its `Makefile` fetches
+   them from `RPi-Distro/firmware-nonfree` at a pinned commit (`FIRMWARE ?= c9d3ae6…`),
+   the version Circle considers right. **This is the recommended route.**
+2. **From this repo**: `entrega/firmware/` already holds the three 43456 files,
+   downloaded from that same commit, because that is what the board asks for.
+   `make-sd.sh` copies them into the card's `/firmware/`.
+3. **By hand**, from the same place:
+   `https://github.com/RPi-Distro/firmware-nonfree/tree/c9d3ae6584ab79d19a4f94ccf701e888f9f87a53/debian/config/brcm80211`
+   - `brcm/brcmfmac43456-sdio.bin` and `brcm/brcmfmac43456-sdio.txt`,
+   - and the regulatory blob **only** from `cypress/`; `brcm/brcmfmac43456-sdio.clm_blob`
+     in that tree is **not** the file you want.
+
+**Trap that costs an afternoon**: the 43455 `.bin` is not in `brcm/` — it is called
+**`cyfmac43455-sdio-minimal.bin`** (in `cypress/`) and must be saved as
+`brcmfmac43455-sdio.bin`. That is exactly what Circle's `Makefile` does, which is why
+using it beats downloading by hand. The `.txt` (NVRAM) and `.clm_blob` (regulatory)
+files *are* in `brcm/`.
+
+**Why `/firmware/` and not the root.** The driver does not search for the file: it
+builds the path by concatenating a prefix given at construction time with the name
+it picked from the table (`namec()` in `p9chan.cpp`: `Path.Format("%s%s", s_pPath, name)`
+then `f_open`). That prefix is `CSTDLIBAPP_WLAN_FIRMWARE_PATH`, which in circle-stdlib
+is `SD:/firmware/`. Putting the files in the root is not "tidier": they are never
+found, because nothing looks there. (Same reason the path is absolute: `SD:/…` resolves
+against the mounted volume, not against FatFs' current directory.)
+
+**If it is missing.** Nothing catastrophic, and the log says all of it: the WLAN
+attempt fails, `mNet.Initialize()` returns FALSE **before** the network task is
+created, the port tries the next device in the list and carries on over Ethernet.
+The first line (`chip … rev …`) always appears; if it does not, the problem is below
+a file (SDIO contact, no chip), not the name.
+
+### Which network types it accepts
+
+The library built for Circle (`wpa_supplicant/Makefile.circle` in the `hostap`
+submodule) defines `CONFIG_DRIVER_CIRCLE`, `CONFIG_CRYPTO_INTERNAL`,
+`CONFIG_BACKEND_FILE`, `CONFIG_NO_CONFIG_WRITE`, `CONFIG_NO_RANDOM_POOL`,
+`CONFIG_NO_ROBUST_AV`, `CONFIG_NO_WMM_AC` and `IEEE8021X_EAPOL`. What the binary can
+do follows from that:
+
+| Network | Works? | Why |
+|---|---|---|
+| **WPA2-PSK (AES/CCMP)**, WPA-PSK | **yes** | the case in Circle's own example (`proto=WPA2`, `key_mgmt=WPA-PSK`), and the one its README reports tested on a board |
+| WPA2-PSK with **TKIP**, and WPA (v1) | should | the RSN code is compiled in; **not verified on a board by me** |
+| **Open**, no password | `key_mgmt=NONE`, no `psk` | the parser accepts it; **not verified on a board** |
+| **WEP** | `key_mgmt=NONE` + `wep_key0=...` | the parser has the WEP keys; WEP is obsolete and not recommended |
+| **WPA3 / WPA2-WPA3 mixed (SAE)** | **no** | that build has no SAE: no `sae.o`/`dragonfly` is compiled and `CONFIG_SAE` is not defined |
+| **WPA-Enterprise (802.1X/EAP)**, `key_mgmt=WPA-EAP` | **no** | `tls_none.o` is compiled and no EAP method (`eap_tls`, `eap_peap`, `eap_ttls`...), so there is nothing to authenticate with |
+| **WPS** | **no** | not compiled |
+
+In practice: if the router offers **WPA2-PSK** (or a mixed mode that includes WPA2),
+it works. If it offers **WPA3 only**, it does not. Most home routers can be set to
+"WPA2/WPA3 mixed" or "WPA2-PSK (AES)", and then it does.
+
+Without `wpa_supplicant.conf` the port uses Ethernet and touches none of it. **The
+WLAN chip reads all of it from the same card**: if `/firmware/` is empty, Circle's
+driver fails, the log says so, and the port carries on with Ethernet.
+
+**A board without WLAN is still an Ethernet board**: the port always links
+Circle's two WLAN libraries (`libwlan`, `libwpa_supplicant`), because the
+circle-stdlib class it inherits from has those objects as members whether or not
+they are used. That is not configuration and takes no room on the card: it is part
+of the binary (and it is what made the `.img` grow in `.83`).
+
+**What IPX is not, here.** It is not TCP/IP: there is no emulated NE2000 network
+card in this core, so Windows 3.1 with its network driver will not find an
+adapter. IPX in DOSBox is **a UDP tunnel on port 213**: one machine is the server
+(`IPXNET STARTSERVER`) and the others connect to it
+(`IPXNET CONNECT <ip> 213`). A real DOS PC with Novell's IPX speaks IPX over
+802.3 Ethernet, which is a different thing on the wire, and that would need a
+bridge this port does not have.
+
 ## How it works
 
 The port is a **libretro frontend** for exactly one core. DOSBox-core was written
@@ -843,6 +1607,10 @@ that is this port's own:
   DOSBox-core's emulator thread, built on Circle's cooperative scheduler.
 * `src/platform/bare_sysinfo.cpp` and `governor_policy.h` - the ARM clock
   governor, its level table and its decision rules.
+* `src/platform/bare_net.h` and `bare_net.cpp` - which device (Ethernet or WLAN,
+  depending on whether `wpa_supplicant.conf` is there), the addresses Circle's
+  stack receives, and the `net:` line in the log. Starting the network itself is
+  circle-stdlib's `CStdlibAppNetwork`, which `CKernel` now inherits from.
 * `src/platform/bare_dynarec.cpp` - the code cache the JIT needs and that bare
   metal does not otherwise provide.
 * `src/platform/bare_storage.h` - the card flush, which is what makes `Ctrl+F9` a
@@ -877,6 +1645,10 @@ make distclean       # remove build/ and third_party/ (keeps opt/)
 | `check-platform` | the symbols `bare_env.h` promises against the ones the platform files define |
 | `check-kernel` | `kernel.cpp` compiles against a stand-in for circle-stdlib |
 | `check-bootconf` | the `/boot.conf` parser, on files people actually write |
+| `check-includes` | that every function defined in a header under `src/` is `static`/`inline`/`constexpr`. It looks trivial: it is what turns a "multiple definition" on the board into a two-second failure here |
+| `check-init-order` | that `kernel.cpp` starts with `CStdlibAppStdio::Initialize()` and calls `mNet.Initialize()` **once**. Starting the network twice halts the board (`bcm54213.cpp`: `assert (!m_bInterruptConnected)`), and that is what `.83` did |
+| `check-kernel-size` | a ceiling on the size of `kernel.o` built on the host: so a blunt growth cannot hide inside "it stopped booting" |
+| `check-net` | `bare_net.cpp`: which device (WLAN when `wpa_supplicant.conf` is present), the addresses Circle receives, and the network's log line. It does **not** test the network: that is the board |
 | `check-scaling` | aspect ratio and screen usage of the scaler, per mode |
 | `check-dynarec` | the page-table walk that makes the JIT cache executable |
 | `check-coreopts` | the CPU cycles the frontend asks the core for |
@@ -893,6 +1665,17 @@ it they report **OMITIDO with a non-zero status**, on purpose. A check that cann
 look is not a check that passes.
 
 ## Troubleshooting
+
+**The board stops on the rainbow screen.** That rainbow is painted by the firmware
+**before** the kernel is loaded, so what fails is the kernel or something it does in
+its first microseconds; and with no framebuffer yet there is no log to read. It has
+happened once, in `.83`: the port declared its own `CScheduler` on top of the one
+circle-stdlib's base class already brings, and `CScheduler`'s constructor begins
+with an `assert` that aborts if one exists already; on a machine with no operating
+system an `assert` is `halt()`, which is this screen exactly. If it happens again,
+the first thing to look at is **what is constructed twice** when inheriting from a
+Circle or circle-stdlib class, and the second is whether `config.txt`'s `kernel=`
+matches the board (`[pi4]` covers the Pi 400).
 
 **`make` says `Config.mk not found`.** Circle is not built. Run
 `./scripts/setup.sh`.

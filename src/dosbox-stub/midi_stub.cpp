@@ -991,6 +991,23 @@ void MIDI_Init (Section *pSection)
 	const char *pMpu    = pProp->Get_string ("mpu401");
 	const char *pConfig = pProp->Get_string ("midiconfig");
 
+	// The two values that decide whether a 7 MB file is read from the card,
+	// printed every time the section is initialised.  `.90`'s quiet log showed
+	// the reader loading a SoundFont while the repo's dosbox.conf says
+	// `mpu401=none`, and NOTHING in that log said which values arrived: the
+	// core logs `Variable section::prop updated to X` only when it CHANGES a
+	// property, and this boot has no `midi::mpu401` line at all, so the value
+	// can only have come from the card's own file - which no log prints.  A
+	// boot that reads the wrong 7 MB and a boot that does not read it look
+	// identical until these two lines exist.
+	{
+		char Msg[320];
+		snprintf (Msg, sizeof Msg, "MIDI: [midi] mpu401=%s midiconfig=%s",
+			  pMpu != nullptr ? pMpu : "(null)",
+			  pConfig != nullptr && *pConfig != '\0' ? pConfig : "(empty)");
+		BareLog (2, Msg);
+	}
+
 	if (pMpu == nullptr
 	    || strcasecmp (pMpu, "none") == 0
 	    || strcasecmp (pMpu, "off") == 0
