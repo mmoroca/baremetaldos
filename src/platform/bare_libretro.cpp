@@ -138,6 +138,22 @@ static void BareLogCallback (retro_log_level level, const char *fmt, ...)
 	vsnprintf (buffer, sizeof buffer, fmt, args);
 	va_end (args);
 
+	// dosbox-core's retro::log() appends "\n" (libretro/src/log.h:24) because
+	// libretro's log callback follows printf conventions; Circle's CLogger
+	// always appends its own "\n" (lib/logger.cpp:198).  Strip trailing line
+	// endings at this boundary so every core line is logged without a blank
+	// line following it.
+	size_t nLen = strlen (buffer);
+	while (nLen > 0 && (buffer[nLen - 1] == '\n' || buffer[nLen - 1] == '\r'))
+	{
+		buffer[--nLen] = '\0';
+	}
+
+	if (nLen == 0)
+	{
+		return;
+	}
+
 	int circleLevel;
 	switch (level)
 	{

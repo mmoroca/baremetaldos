@@ -128,7 +128,7 @@ const char *BareProbeDir (const char *pPath)
 	}
 
 	snprintf (s_ProbeBuffer, sizeof s_ProbeBuffer, "dir %s: %s",
-		  Basename (pPath),
+		  pPath,
 		  pDir != nullptr ? "listable" : (nOpenErrno == 0 ? "not listable"
 								 : "missing"));
 

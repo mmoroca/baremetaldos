@@ -32,6 +32,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include "platform/bare_env.h"
+#include "platform/bare_net.h"
 #include "platform/bare_storage.h"
 
 #include <circle/logger.h>
@@ -63,6 +64,9 @@ static constexpr unsigned MixerRate = 44100;
 // The base class ("dosbox") is what names the kernel in the Circle log.
 CKernel::CKernel (void)
 :	CStdlibAppStdio ("dosbox"),
+	m_pWLAN (nullptr),
+	m_pNet (nullptr),
+	m_pWPASupplicant (nullptr),
 	m_nBootLogLevel (2),
 	m_bReportForced (FALSE),
 	m_nStatusLine (0),
@@ -135,6 +139,10 @@ void CKernel::Cleanup (void)
 	// becomes IOCtl(DEVICE_IOCTL_SYNC) on the SD card driver.  The sequence and
 	// its failure modes live in bare_storage.h, where check-storage can run them
 	// on the host; this is only the call and the log line.
+	// Close the log file BEFORE flushing FatFs/SD so its final buffered bytes
+	// are closed and synced to the card together with any DOS save files.
+	BareLogClose ();
+
 	{
 		const bare_storage::TReport Report = bare_storage::Flush ();
 		const bare_storage::TResult Result = Report.Result;
@@ -266,14 +274,148 @@ boolean CKernel::Initialize (void)
 	// once, below, after BareVideoInit, where it lands on the screen that stays.
 
 	// --- the port's own settings ------------------------------------------
-	// Read before the frame buffer exists, because the display mode is one of
-	// them, and before the logger loses the screen, so that a bad file is
-	// reported where it can still be read.
+	// Read before the frame buffer exists, because the display mode, log file
+	// and network config are in this file.
 	TBootConfig Config;
 	ReadBootConfig (&Config);
+
+	// Mirror Circle's logger to SD:/dosbox.log (unless log_file = off) right
+	// after SD: is mounted, so network / WLAN / core messages are all recorded
+	// on the card even without a serial cable.
+	if (Config.bHaveLogFile)
+	{
+		BareLogOpen (Config.LogFile);
+	}
+
 	if (Config.Warning[0] != '\0')
 	{
 		Report ("%s", Config.Warning);
+	}
+
+	// --- the network (Phase 1: dynamic init after SD: mount) ---------------
+	//
+	// Circle's CNetDeviceLayer fixes m_DeviceType in its constructor and has no
+	// setter.  Constructing CNetSubSystem here - after ReadBootConfig() and
+	// BareNetDevice() - passes the actual device (WLAN or Ethernet) and the
+	// actual IPv4 settings from boot.conf straight into CNetSubSystem, so WLAN
+	// EAPOL frames reach CWPASupplicant through CLinkLayer instead of being
+	// routed to an unplugged Ethernet device.
+	if (Config.bNetOff)
+	{
+		Report ("%s", BareNetDescribe (&Config, BARE_NET_OFF, nullptr));
+	}
+	else
+	{
+		const int nDevice = BareNetDevice ();
+		const TNetDeviceType Device = nDevice == BARE_NET_DEVICE_WLAN
+					      ? NetDeviceTypeWLAN
+					      : NetDeviceTypeEthernet;
+		boolean bDeviceReady = TRUE;
+
+		if (Device == NetDeviceTypeWLAN)
+		{
+			m_pWLAN = new CBcm4343Device (BOOT_CONFIG_NET_WLAN_FIRMWARE);
+			if (m_pWLAN != nullptr && m_pWLAN->Initialize ())
+			{
+				Report ("net: device WLAN");
+			}
+			else
+			{
+				Report ("net: WLAN device did not start; no network this boot");
+				delete m_pWLAN;
+				m_pWLAN = nullptr;
+				bDeviceReady = FALSE;
+			}
+		}
+		else
+		{
+			Report ("net: device Ethernet");
+		}
+
+		boolean bNetUp = FALSE;
+		if (bDeviceReady)
+		{
+			m_pNet = new CNetSubSystem (
+				BareNetIPAddress (&Config),
+				BareNetNetMask (&Config),
+				BareNetGateway (&Config),
+				nullptr,
+				DEFAULT_HOSTNAME,
+				Device);
+
+			if (m_pNet != nullptr && m_pNet->Initialize (FALSE))
+			{
+				bNetUp = TRUE;
+			}
+			else
+			{
+				Report ("net: stack failed to initialise; no network this boot");
+			}
+		}
+
+		if (bNetUp && Device == NetDeviceTypeWLAN)
+		{
+			m_pWPASupplicant = new CWPASupplicant (BOOT_CONFIG_NET_WLAN_CONF);
+			if (m_pWPASupplicant == nullptr || !m_pWPASupplicant->Initialize ())
+			{
+				Report ("net: wpa_supplicant failed to initialise");
+			}
+		}
+
+		if (bNetUp)
+		{
+			CGlueNetworkInit (*m_pNet);
+
+			const u64 nStartMicros = BareMicros ();
+			const u64 nBoundMicros = static_cast<u64> (
+				Device == NetDeviceTypeWLAN
+					? BARE_NET_WLAN_WAIT_MS
+					: BARE_NET_WAIT_MS) * 1000ULL;
+
+			boolean bLinkSeen = FALSE;
+			u64 nLinkMicros = 0;
+
+			while (BareMicros () - nStartMicros < nBoundMicros)
+			{
+				if (m_pNet->IsRunning ())
+				{
+					break;
+				}
+
+				if (m_pNet->GetNetDeviceLayer ()->IsRunning ())
+				{
+					if (!bLinkSeen)
+					{
+						bLinkSeen = TRUE;
+						nLinkMicros = BareMicros ();
+					}
+					else if (BareMicros () - nLinkMicros
+						 >= static_cast<u64> (BARE_NET_DHCP_GRACE_MS) * 1000ULL)
+					{
+						break;
+					}
+				}
+
+				CScheduler::Get ()->Yield ();
+			}
+
+			if (m_pNet->IsRunning ())
+			{
+				u8 Address[4];
+				m_pNet->GetConfig ()->GetIPAddress ()->CopyTo (Address);
+				Report ("%s", BareNetDescribe (&Config, BARE_NET_READY, Address));
+			}
+			else
+			{
+				const boolean bLinkNow = m_pNet->GetNetDeviceLayer ()->IsRunning ();
+				Report ("%s%s",
+					BareNetDescribe (&Config, BARE_NET_NOT_READY, nullptr),
+					bLinkNow ? "; link is up, DHCP still asking"
+						 : "; no link yet");
+			}
+		}
+
+		BareLogFlush ();
 	}
 
 	// --- how much of this boot goes on the screen --------------------------
@@ -491,6 +633,10 @@ boolean CKernel::Initialize (void)
 	Report ("%s", BareProbeDir ("/dos"));
 
 	Report ("core: load %s", pContent);
+	// Flush buffered boot lines BEFORE retro_load_game() starts reading the
+	// SoundFont and dosbox.conf, so the 16 KiB RAM buffer starts empty for the
+	// entire core-load phase.
+	BareLogFlush ();
 	if (!BareCoreLoadGame (pContent))
 	{
 		Report ("FAIL: cannot load %s", pContent);
@@ -544,6 +690,7 @@ boolean CKernel::Initialize (void)
 	}
 
 	Report ("first frame...");
+	BareLogFlush ();
 
 	// Only reached when the load worked; on the failing path the probe lines
 	// above are the ones that matter.
@@ -1422,6 +1569,10 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 			// screen and not only here.
 			(void) BareVideoScreenshot ();
 		}
+
+		// Deferred log flush: runs here between frames, never from inside
+		// CLogger::Write(), so logging can never re-enter FatFs / CEMMCDevice.
+		BareLogTick ();
 
 		// The status line, once a second, in the unused strip at the bottom of
 		// the display.  Hidden by default; PetSis toggles it (bare_libretro.cpp)

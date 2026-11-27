@@ -83,22 +83,25 @@ private:
 	/// \brief Circle's cooperative scheduler.
 	///
 	/// Nothing calls it directly.  It is a member because *constructing* it is
-	/// what makes a scheduler exist, and two things depend on one existing:
+	/// what makes a scheduler exist, and three things depend on one existing:
 	///
 	///   * libc++'s std::thread, which DOSBox-core uses inside retro_load_game()
-	///     to run the emulator.  circle-stdlib's __libcpp_thread_create() builds
-	///     a CLibCXXTask, i.e. a Circle CTask, and CTask's constructor ends with
-	///     CScheduler::Get()->AddTask(this).
-	///   * bare_input.cpp, which yields to pace USB polling.
+	///     to run the emulator;
+	///   * bare_input.cpp, which yields to pace USB polling;
+	///   * Circle's network task (CNetTask) and wpa_supplicant kproc.
 	///
-	/// CScheduler has no Initialize() - its constructor sets the static instance
-	/// pointer and Get() returns it.  CStdlibAppStdio does not have a scheduler
-	/// member (only CStdlibAppNetwork does), so before this member existed
-	/// Get() returned null and CTask's constructor dereferenced it.  The emulator
-	/// died inside std::thread without a single log line, which is exactly what
-	/// the boot showed: "Setting pixel format to RETRO_PIXEL_FORMAT_XRGB8888."
-	/// and then silence.
+	/// CKernel deliberately inherits from CStdlibAppStdio rather than
+	/// CStdlibAppNetwork: CStdlibAppNetwork constructs CNetSubSystem (and its
+	/// CNetDeviceLayer::m_DeviceType) before SD: is mounted, locking the stack
+	/// to Ethernet when WLAN is requested later.  Keeping CStdlibAppStdio lets
+	/// Initialize() mount SD:, read boot.conf / wpa_supplicant.conf, and then
+	/// allocate the network objects with the real device type and addresses.
 	CScheduler mScheduler;
+
+	/// \brief Dynamically allocated network stack (created after SD: mount).
+	CBcm4343Device *m_pWLAN;
+	CNetSubSystem  *m_pNet;
+	CWPASupplicant *m_pWPASupplicant;
 
 	/// \brief How much of the boot is written to the screen once the port owns
 	///	   it: 2 = everything, 1 = this port's lines only (boot.conf

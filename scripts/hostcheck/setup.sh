@@ -217,14 +217,24 @@ EOF
 # to Circle's USB stack - and that .60 rewrote to add gamepads - was compiled by
 # nothing except the cross build.  Adding the stand-ins is
 # what lets it be compiled here.
-cat > circle/devicenameservice.h <<'EOF'
+cat > circle/device.h <<'EOF'
 #pragma once
 #include <circle/types.h>
+#include <cstddef>
 class CDevice
 {
 public:
+	virtual int Read (void *pBuffer, size_t nCount) { (void) pBuffer; (void) nCount; return -1; }
+	virtual int Write (const void *pBuffer, size_t nCount) { (void) pBuffer; (void) nCount; return -1; }
+	virtual int IOCtl (unsigned long ulCmd, void *pData) { (void) ulCmd; (void) pData; return -1; }
 	virtual ~CDevice (void) {}
 };
+#define DEVICE_IOCTL_SYNC 0x10001U
+EOF
+
+cat > circle/devicenameservice.h <<'EOF'
+#pragma once
+#include <circle/device.h>
 class CDeviceNameService
 {
 public:

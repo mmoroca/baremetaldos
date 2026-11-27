@@ -604,4 +604,18 @@ extern "C" u32 BareJoypadBits (void);
 extern "C" s16 BareJoypadAxis (unsigned nIndex, unsigned nId);
 
 
+/// \brief Start mirroring Circle's logger into a file on the SD card.
+///        Failure to open the file is non-fatal (logging stays on screen/serial).
+void BareLogOpen (const char *pPath);
+
+/// \brief Periodic deferred flush, called from CKernel::Run() between frames.
+///        Only this function (plus BareLogFlush/Close) ever touches FatFs/SD.
+void BareLogTick (void);
+
+/// \brief Flush any buffered log lines to the card immediately (safe points only).
+void BareLogFlush (void);
+
+/// \brief Detach the file tee from CLogger, flush and close the log file.
+void BareLogClose (void);
+
 #endif

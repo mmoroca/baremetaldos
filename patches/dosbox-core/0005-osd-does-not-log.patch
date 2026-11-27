@@ -1,0 +1,113 @@
+diff --git a/libretro/src/libretro_message.cpp b/libretro/src/libretro_message.cpp
+index 4a9223d..6f0b0e7 100644
+--- a/libretro/src/libretro_message.cpp
++++ b/libretro/src/libretro_message.cpp
+@@ -45,6 +45,47 @@ void showOsdImpl(
+ 
+ } // namespace retro::internal
+ 
++namespace retro {
++
++void showOsdQuiet(
++    const std::string& msg, const retro_message_type msg_type,
++    const std::chrono::milliseconds duration, const int priority,
++    const retro_log_level log_level) noexcept
++{
++    showOsdQuiet(msg.c_str(), msg_type, duration, priority, log_level);
++}
++
++// Same as showOsdImpl() without the trailing retro::log() call, for callers
++// that already logged the exact same event via LOG_MSG().
++void showOsdQuiet(
++    const char* const msg, const retro_message_type msg_type,
++    const std::chrono::milliseconds duration, const int priority,
++    const retro_log_level log_level) noexcept
++{
++    using namespace std::chrono;
++
++    if (msg_api_version < 1) {
++        const float fps = render.src.fps > 1 ? render.src.fps : 60;
++        const unsigned int duration_frames = fps * duration.count() / 1000.0f;
++        retro_message handle{msg, duration_frames};
++        msg_env_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &handle);
++        return;
++    }
++
++    retro_message_ext msg_ext{
++        msg,
++        static_cast<unsigned int>(duration.count()),
++        static_cast<unsigned int>(priority),
++        log_level,
++        RETRO_MESSAGE_TARGET_OSD,
++        msg_type,
++        -1,
++    };
++    msg_env_cb(RETRO_ENVIRONMENT_SET_MESSAGE_EXT, &msg_ext);
++}
++
++} // namespace retro
++
+ namespace retro {
+ void setMessageEnvCb(retro_environment_t cb)
+ {
+diff --git a/libretro/src/libretro_message.h b/libretro/src/libretro_message.h
+index cce181c..b2d5a4e 100644
+--- a/libretro/src/libretro_message.h
++++ b/libretro/src/libretro_message.h
+@@ -67,6 +67,16 @@ inline void showOsdError(
+     internal::showOsdImpl(msg, duration, priority, RETRO_LOG_ERROR, msg_type);
+ }
+ 
++// BM-DOS: show an OSD message without echoing a second copy to retro::log().
++// Used only at the four CPU_CycleIncrease/Decrease call sites in cpu.cpp that
++// already emit LOG_MSG() immediately above.
++void showOsdQuiet(
++    const std::string& msg, retro_message_type msg_type,
++    std::chrono::milliseconds duration = 2s, int priority = 50,
++    retro_log_level log_level = RETRO_LOG_INFO) noexcept;
++void showOsdQuiet(
++    const char* msg, retro_message_type msg_type, std::chrono::milliseconds duration,
++    int priority, retro_log_level log_level) noexcept;
+ } // namespace retro
+ 
+ /*
+diff --git a/src/cpu/cpu.cpp b/src/cpu/cpu.cpp
+index 5aebdfa..31e9a45 100644
+--- a/src/cpu/cpu.cpp
++++ b/src/cpu/cpu.cpp
+@@ -2109,7 +2109,7 @@ void CPU_CycleIncrease(bool pressed) {
+ 		LOG_MSG("CPU speed: max %d percent.",CPU_CyclePercUsed);
+ 		GFX_SetTitle(CPU_CyclePercUsed,-1,false);
+ #ifdef __LIBRETRO__
+-		retro::showOsdInfo(
++		retro::showOsdQuiet(
+ 			fmt::format("CPU speed: max {} percent.", CPU_CyclePercUsed),
+ 			RETRO_MESSAGE_TYPE_STATUS);
+ #endif
+@@ -2129,7 +2129,7 @@ void CPU_CycleIncrease(bool pressed) {
+ 			LOG_MSG("CPU speed: fixed %d cycles.",CPU_CycleMax);
+ 		GFX_SetTitle(CPU_CycleMax,-1,false);
+ #ifdef __LIBRETRO__
+-		retro::showOsdInfo(
++		retro::showOsdQuiet(
+ 			fmt::format("CPU speed: fixed {} cycles.", CPU_CycleMax), RETRO_MESSAGE_TYPE_STATUS);
+ #endif
+ 	}
+@@ -2149,7 +2149,7 @@ void CPU_CycleDecrease(bool pressed) {
+ 			LOG_MSG("CPU speed: max %d percent.",CPU_CyclePercUsed);
+ 		GFX_SetTitle(CPU_CyclePercUsed,-1,false);
+ #ifdef __LIBRETRO__
+-		retro::showOsdInfo(
++		retro::showOsdQuiet(
+ 			fmt::format("CPU speed: max {} percent.", CPU_CyclePercUsed),
+ 			RETRO_MESSAGE_TYPE_STATUS);
+ #endif
+@@ -2164,7 +2164,7 @@ void CPU_CycleDecrease(bool pressed) {
+ 		LOG_MSG("CPU speed: fixed %d cycles.",CPU_CycleMax);
+ 		GFX_SetTitle(CPU_CycleMax,-1,false);
+ #ifdef __LIBRETRO__
+-		retro::showOsdInfo(
++		retro::showOsdQuiet(
+ 			fmt::format("CPU speed: fixed {} cycles.", CPU_CycleMax), RETRO_MESSAGE_TYPE_STATUS);
+ #endif
+ 	}

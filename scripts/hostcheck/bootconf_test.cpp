@@ -139,7 +139,37 @@ static const TCase Cases[] =
 	// is the one to fix.
 	{ "dos errores: manda el primero",
 	  "display = 99999x99999\nresolucion = 800x600\n",
-	  1280, 720, false, 0, "auto", "auto", "out of range" },};
+	  1280, 720, false, 0, "auto", "auto", "out of range" },
+
+	// Phase 0/1: log_file and network keys.
+	{ "log_file = off",
+	  "log_file = off\n",
+	  1280, 720, false, 0, "auto", "auto", nullptr },
+
+	{ "log_file personalizado",
+	  "log_file = SD:/mi.log\n",
+	  1280, 720, false, 0, "auto", "auto", nullptr },
+
+	{ "net = off",
+	  "net = off\n",
+	  1280, 720, false, 0, "auto", "auto", nullptr },
+
+	{ "net = dhcp e IP fija completa",
+	  "net = dhcp\nip = 192.168.1.50\nnetmask = 255.255.255.0\ngateway = 192.168.1.1\n",
+	  1280, 720, false, 0, "auto", "auto", nullptr },
+
+	{ "net invalido",
+	  "net = wifi\n",
+	  1280, 720, false, 0, "auto", "auto", "unknown net" },
+
+	{ "ip fuera de rango",
+	  "ip = 192.168.1.300\n",
+	  1280, 720, false, 0, "auto", "auto", "cannot read ip" },
+
+	{ "ip con basura al final",
+	  "ip = 192.168.1.50/24\n",
+	  1280, 720, false, 0, "auto", "auto", "cannot read ip" },
+};
 
 static unsigned Errors = 0;
 
@@ -230,6 +260,36 @@ int main (void)
 	}
 
 	remove (BOOT_CONFIG);
+
+	// Direct assertions on the new Phase 0/1 fields so the parser cannot
+	// accept a key and silently leave its struct member untouched.
+	{
+		FILE *pFile = fopen (BOOT_CONFIG, "w");
+		fputs ("log_file = off\nnet = off\nip = 10.20.30.40\nnetmask = 255.255.0.0\ngateway = 10.20.0.1\n", pFile);
+		fclose (pFile);
+		TBootConfig Cfg;
+		ReadBootConfig (&Cfg);
+		Check (!Cfg.bHaveLogFile, "campos fase 0/1", "log_file = off");
+		Check (Cfg.bNetOff, "campos fase 0/1", "net = off");
+		Check (Cfg.bHaveIP && Cfg.IPAddress[0] == 10 && Cfg.IPAddress[1] == 20
+		       && Cfg.IPAddress[2] == 30 && Cfg.IPAddress[3] == 40,
+		       "campos fase 0/1", "ip = 10.20.30.40");
+		Check (Cfg.bHaveNetMask && Cfg.NetMask[0] == 255 && Cfg.NetMask[1] == 255
+		       && Cfg.NetMask[2] == 0 && Cfg.NetMask[3] == 0,
+		       "campos fase 0/1", "netmask = 255.255.0.0");
+		Check (Cfg.bHaveGateway && Cfg.Gateway[0] == 10 && Cfg.Gateway[1] == 20
+		       && Cfg.Gateway[2] == 0 && Cfg.Gateway[3] == 1,
+		       "campos fase 0/1", "gateway = 10.20.0.1");
+		remove (BOOT_CONFIG);
+	}
+
+	{
+		TBootConfig Cfg;
+		ReadBootConfig (&Cfg);
+		Check (Cfg.bHaveLogFile && strcmp (Cfg.LogFile, "SD:/dosbox.log") == 0,
+		       "defecto sin fichero", "log_file = SD:/dosbox.log");
+		Check (!Cfg.bNetOff && !Cfg.bHaveIP, "defecto sin fichero", "net = dhcp");
+	}
 
 	printf ("\n%s (%u fallos)\n", Errors == 0 ? "TODO BIEN" : "HAY FALLOS", Errors);
 

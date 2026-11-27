@@ -38,8 +38,8 @@
 # Version stamp.  Printed by "make check" and "make version" so that a support
 # conversation can start with "which snapshot are you running?" instead of
 # guessing.  Bump it whenever the build system changes.
-PROJECT_SNAPSHOT ?= 2026-11-11.82
-PROJECT_SNAPSHOT_DATE ?= 2026-11-11
+PROJECT_SNAPSHOT ?= 2026-11-27.84
+PROJECT_SNAPSHOT_DATE ?= 2026-11-27
 
 # Raspberry Pi model: 3, 4 or 5.  4 is the default because it is the sweet
 # spot for this emulator (AArch64, fast enough for the interpreter core).
@@ -569,6 +569,8 @@ APP_SRCS := \
 	src/platform/bare_input.cpp \
 	src/platform/bare_thread.cpp \
 	src/platform/bare_time.cpp \
+	src/platform/bare_logtee.cpp \
+	src/platform/bare_net.cpp \
 	src/platform/bare_fs.cpp \
 	src/platform/bare_freespace.cpp \
 	src/platform/bare_sysinfo.cpp \
@@ -977,7 +979,10 @@ $(foreach src,$(DOSBOX_C_SRCS) $(LIBRETRO_COMMON_SRCS),$(eval $(call DOSBOX_C_OB
 # lib/sound is built by Circle's own makeall ("cd sound"), it is simply missing
 # from the variable.  Appended at the end for readability: Rules.mk wraps all of
 # $(LIBS) in --start-group/--end-group, so link order does not matter here.
-LIBS := $(CIRCLE_STDLIB_LIBS) $(CIRCLEHOME)/lib/sound/libsound.a
+LIBS := $(CIRCLE_STDLIB_LIBS) \
+	$(CIRCLEHOME)/lib/sound/libsound.a \
+	$(CIRCLEHOME)/addon/wlan/libwlan.a \
+	$(CIRCLEHOME)/addon/wlan/hostap/wpa_supplicant/libwpa_supplicant.a
 
 # ---------------------------------------------------------------------------
 # Overriding a libgloss stub that returns ENOSYS
@@ -1373,12 +1378,30 @@ check-dynarec-hook:
 	@DOSBOX_DIR="$(DOSBOX_DIR)" HOST_CXX="$(HOST_CXX)" \
 		sh scripts/hostcheck/check-dynarec-hook.sh
 
+.PHONY: check-logtee check-net
+check-logtee:
+	@sh scripts/hostcheck/setup.sh > /dev/null
+	@mkdir -p build
+	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow -Werror \
+		-I$(CURDIR)/scripts/hostcheck -I$(CURDIR)/src/platform \
+		-o build/logtee_test \
+		scripts/hostcheck/logtee_test.cpp src/platform/bare_logtee.cpp
+	@./build/logtee_test
+
+check-net:
+	@sh scripts/hostcheck/setup.sh > /dev/null
+	@mkdir -p build/netcheck
+	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow -Werror \
+		-I$(CURDIR)/scripts/hostcheck -I$(CURDIR)/src/platform \
+		-o build/net_test scripts/hostcheck/net_test.cpp
+	@cd build/netcheck && ../net_test
+
 .PHONY: check-host
 
 # Everything that can be checked without the ARM toolchain, in the order that
 # makes failure cheapest to read: the contract, then our kernel, then the
 # config parser.  This is the target to run before a cross build.
-check-host: check-platform check-kernel check-bootconf check-scaling check-dynarec \
+check-host: check-platform check-kernel check-bootconf check-logtee check-net check-scaling check-dynarec \
             check-coreopts check-status check-sf2reader check-resample check-storage \
             check-governor check-portorder check-dynarec-hook
 print-srcs:
