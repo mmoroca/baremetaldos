@@ -19,6 +19,7 @@ void BareVideoInit (void);
 void BareVideoDeinit (void);
 void BareVideoPresent (const void *, unsigned, unsigned, unsigned);
 unsigned BareVideoFramesPresented (void);
+void BareVideoTimingTake (unsigned *, unsigned *);
 boolean BareVideoScreenshot (void);
 void BareVideoFooterSetVisible (boolean);
 boolean BareVideoFooterVisible (void);
