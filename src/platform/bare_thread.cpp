@@ -344,6 +344,17 @@ auto switchThread (const ThreadSwitchReason reason) -> ThreadSwitchReason
 
 	if (CScheduler::Get ()->GetCurrentTask () == s_pMainTask)
 	{
+		// If the emulator finished a slow frame (e.g. a >50 ms disk read) while
+		// the frontend was outside switchThread(), deliver that pending report
+		// directly instead of waking the emulator for a second frame first.
+		if (s_bLastReasonValid)
+		{
+			const ThreadSwitchReason reason_reported = s_LastReason;
+			s_bLastReasonValid = FALSE;
+			s_LastReason = ThreadSwitchReason::None;
+			return reason_reported;
+		}
+
 		// ------------------------------------------------------------------
 		// The frontend is asking.  Give the CPU to the emulator task and get
 		// it back.  See the comment on s_bHandedOver for why there is no
@@ -574,13 +585,20 @@ auto switchThread (const ThreadSwitchReason reason) -> ThreadSwitchReason
 	// keeps emulating behind a picture nobody updates.  Making this conditional
 	// on "the frontend is waiting" was tempting and wrong - the frontend may be
 	// between calls, and then it never gets scheduled again.
+	// .96: keep the emulator task parked until the frontend explicitly asks
+	// for the next frame (s_bHandedOver == TRUE).  Previously this loop only
+	// checked s_bHoldEmulator, so BareInputPoll()'s CScheduler::Yield() at the
+	// start of every retro_run() woke the emulator for an unrequested extra
+	// frame (capped by SimpleusDelay at 14.3 ms), doubling the emulated frame
+	// rate per retro_run() and accelerating light games like Monkey Island
+	// unless cycles were cranked to force 35/70 fps.
 	++s_nEmulatorYields;
 	s_bEmulatorDriving = TRUE;
 	do
 	{
 		CScheduler::Get ()->Yield ();
 	}
-	while (s_bHoldEmulator && !s_bExiting);
+	while ((!s_bHandedOver || s_bHoldEmulator) && !s_bExiting);
 
 	// NO tope here (see the .57 note below), but a count, so the frontend can
 	// tell "DOSBox is drawing faster than the display" from "DOSBox is

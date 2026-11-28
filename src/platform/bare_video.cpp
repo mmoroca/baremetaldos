@@ -302,11 +302,6 @@ unsigned s_nCoreAspectX = 0;
 unsigned s_nCoreAspectY = 0;
 boolean s_bAspectFromCore = FALSE;
 
-u32 *s_pMirror = nullptr;
-unsigned s_nMirrorPixels = 0;		// allocated
-unsigned s_nMirrorWidth = 0;		// valid
-unsigned s_nMirrorHeight = 0;
-
 
 u32 *FrameBufferWords (void)
 {
@@ -1261,10 +1256,10 @@ static void BareVideoClearOutside (void);
 // definition, by the panel switch.
 static void ClearSlot (unsigned nSlot);
 
-// Copies the source frame into the mirror; FALSE only if the mirror could not
-// be allocated.
-boolean MirrorStore (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
-		     unsigned nPitchBytes);
+// Samples the source frame for the governor's static-screen detector without
+// copying the frame buffer.
+static void UpdateFrameHash (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
+			     unsigned nPitchBytes);
 
 void BareVideoPresent (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
 		       unsigned nPitchBytes)
@@ -1324,13 +1319,9 @@ void BareVideoPresent (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
 		return;
 	}
 
-	// Keep the source.  Everything below (and BareVideoRepaint, and the line
-	// slots) works from this copy, so that the picture can be rebuilt without
-	// the core, which is what lets a line erase itself properly.
-	if (!MirrorStore (pPixels, nWidth, nHeight, nPitchBytes))
-	{
-		return;
-	}
+	// Track whether the picture changed (every 64th word, directly from
+	// pPixels with zero copy) so the governor can detect an idle DOS prompt.
+	UpdateFrameHash (pPixels, nWidth, nHeight, nPitchBytes);
 
 	PresentVisible (pPixels, nWidth, nHeight, nPitchBytes);
 
@@ -1396,59 +1387,25 @@ void BareVideoPresent (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
 	// its text changes - once a second for the panel - and it stays.
 }
 
-// Keep the source frame.  Returns FALSE only when there is nowhere to keep it,
-// which is a malloc failure and therefore a real problem; the caller then skips
-// the frame instead of drawing from a stale buffer.
-boolean MirrorStore (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
-		     unsigned nPitchBytes)
+// --- .65g / .95: did this frame say anything? ------------------------------
+// Every 64th word, FNV-ish, read directly from DOSBox's source buffer.
+// At 320x200 that is 1000 words and at 640x400 it is 4000 words - a few
+// microseconds, with zero heap mirror and zero per-frame memcpy.  (.95 removed
+// the old s_pMirror copy after verifying BareVideoRepaint() had zero callers
+// and BareVideoScreenshot() reads the hardware framebuffer directly.)
+static void UpdateFrameHash (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
+			     unsigned nPitchBytes)
 {
-	const unsigned nNeeded = nWidth * nHeight;
-	if (nNeeded > s_nMirrorPixels)
-	{
-		// Grow only, never shrink: a game that switches from 640x480 to
-		// 320x200 and back should not allocate twice per mode change.
-		delete[] s_pMirror;
-		s_pMirror = new u32[nNeeded];
-		s_nMirrorPixels = s_pMirror != nullptr ? nNeeded : 0;
-
-		if (s_pMirror == nullptr)
-		{
-			CLogger::Get ()->Write (FromVideo, LogError,
-				"cannot keep a %ux%u source frame (%u KB)",
-				nWidth, nHeight, nNeeded * (unsigned) sizeof (u32) / 1024);
-			s_nMirrorWidth = 0;
-			s_nMirrorHeight = 0;
-			return FALSE;
-		}
-	}
-
 	const unsigned nSrcPitch = nPitchBytes / 4;
+	u64 nHash = 1469598103934665603ULL;
 	for (unsigned nY = 0; nY < nHeight; nY++)
 	{
-		memcpy (s_pMirror + nY * nWidth, pPixels + nY * nSrcPitch,
-			nWidth * sizeof (u32));
-	}
-
-	s_nMirrorWidth = nWidth;
-	s_nMirrorHeight = nHeight;
-
-	// --- .65g: did this frame say anything? --------------------------------
-	// Every 64th word, FNV-ish, over the same bytes that were just copied.
-	// At 640x400 that is 4000 reads out of 256000 - nothing next to the copy
-	// it rides on, and precise enough for one question: is this the same
-	// picture as last time?  A prompt that is simply sitting there produces
-	// an identical buffer 70 times a second; a game in motion changes it every
-	// time; a scrolling text screen changes it when it scrolls.
-	//
-	// The alternative - comparing the whole buffer - would cost a memcmp over
-	// 400 KB per frame to answer a question a hash of every 64th word answers
-	// for the purposes of a governor that is making a decision per *second*.
-	u64 nHash = 1469598103934665603ULL;
-	const u32 *pFlat = s_pMirror;
-	const unsigned nWords = nWidth * nHeight;
-	for (unsigned nI = 0; nI < nWords; nI += 64)
-	{
-		nHash = (nHash ^ pFlat[nI]) * 1099511628211ULL;
+		const u32 *pRow = pPixels + nY * nSrcPitch;
+		unsigned nX = (64u - ((nY * nWidth) & 63u)) & 63u;
+		for (; nX < nWidth; nX += 64)
+		{
+			nHash = (nHash ^ pRow[nX]) * 1099511628211ULL;
+		}
 	}
 	nHash ^= (static_cast<u64> (nWidth) << 32) | nHeight;
 
@@ -1458,8 +1415,6 @@ boolean MirrorStore (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
 		s_nLastFrameHash = nHash;
 		s_bLastFrameHashValid = TRUE;
 	}
-
-	return TRUE;
 }
 
 // Grow-only cached DMA staging buffers in HEAP_LOW (< 1 GB, 64-byte aligned).
@@ -1788,47 +1743,6 @@ void BareVideoSetSourceAspect (unsigned nAspectX, unsigned nAspectY)
 	// changed, and here the geometry is exactly the same.
 	s_nSrcWidth = 0;
 	s_nSrcHeight = 0;
-}
-
-void BareVideoRepaint (void)
-{
-	// The present path only recomputes what is visible; see the mirror above.
-	// This is what makes a skipped present still erase a line, and what makes
-	// a line change not leave the old one behind: the source frame is still
-	// here, so the rectangle under the line can be rebuilt without waiting for
-	// the emulator to draw anything.
-	if (s_pMirror == nullptr || s_nMirrorWidth == 0 || s_nMirrorHeight == 0)
-	{
-		return;
-	}
-
-	if (s_pFrameBuffer == nullptr)
-	{
-		return;
-	}
-
-	// Reuse the normal present path: it is the one place that knows about the
-	// scale, the centring and the row buffer.  Passing the mirror as the
-	// source costs one extra copy of the visible rectangle and saves having a
-	// second implementation of the scaler that could disagree with the first.
-	const unsigned nPitchBytes = s_nMirrorWidth * static_cast<unsigned> (sizeof (u32));
-
-	// The picture only.  The slots live in the reserved strip below it and
-	// were not covered by anything this repaint is undoing (see the note in
-	// BareVideoPresent), so redrawing them here would be work with no effect.
-	PresentVisible (s_pMirror, s_nMirrorWidth, s_nMirrorHeight, nPitchBytes);
-
-	// And the line slots, after the picture and not before: DrawSlot() paints
-	// in the reserved strip, and anything drawn before PresentVisible() is a
-	// black rectangle by the time the frame is on screen.  BareVideoPresent()
-	// deliberately does not repaint them (they only change once a second), so
-	// this is the path that puts them back when something else has scribbled
-	// over the strip - the wipe at the start of a mode, and the log lines that
-	// the fuzzing probe below writes there.
-	for (unsigned nSlot = 0; nSlot < MaxSlots; nSlot++)
-	{
-		DrawSlot (nSlot);
-	}
 }
 
 // ---------------------------------------------------------------------------

@@ -248,20 +248,34 @@ cat > "$STAGE/LEEME.txt" <<'EOF'
 BM-DOS - tarjeta SD
 =========================
 
-/dosbox/dosbox.conf   Configuracion de DOSBox. Se edita en el PC.
-/dos/                 Aqui van los juegos, un directorio por juego.
-                      En DOS aparece como C:   (MOUNT C /dos)
-/dosbox/saves/        Guardados y el disco de superposicion (overlay).
-/dosbox/system/       ROMs/soundfonts opcionales.
+/boot.conf                  Opciones del port (resolucion, red, log).
+/cmdline.txt                Opciones de Circle (UNA sola linea, sin comentarios).
+/config.txt                 Opciones del firmware de la Raspberry Pi.
+/dosbox/dosbox.conf         Configuracion de DOSBox (ciclos, MIDI, IPX, autoexec).
+/dos/                       Aqui van tus juegos, un directorio por juego.
+                            En DOS aparece como C:   (MOUNT C /dos)
+/dosbox/saves/              Partidas guardadas y disco de superposicion (overlay).
+/dosbox/system/soundfonts/  SoundFonts (.sf2) opcionales para musica General MIDI.
+/firmware/                  Firmware Wi-Fi (brcmfmac*) si usas WLAN.
+/wpa_supplicant.conf        Opcional: si existe en la raiz, activa Wi-Fi en vez
+                            de Ethernet (necesita country=XX y /firmware/).
 
 Arranque: el emulador entra directamente en DOS y ejecuta el [autoexec] de
-dosbox.conf.  Si quieres arrancar un juego automatico, descomenta las lineas
-"cd" y "*.EXE" al final de ese fichero.
+/dosbox/dosbox.conf.  Si quieres arrancar un juego automaticamente, descomenta
+las lineas "cd" y "*.EXE" al final de ese fichero.  Por defecto boot_log=off y
+log_file=off en /boot.conf; para diagnosticar un problema, pon boot_log=auto y
+log_file=SD:/dosbox.log.
 
-Teclado USB y raton USB: conectar antes de encender (el hot-plug funciona pero
-el primer informe de un teclado conectado en caliente puede perder una tecla).
+Teclas utiles:
+  Ctrl+F9            Apagado seguro (vacia la tarjeta antes de cortar corriente).
+  PetSis             Mostrar / ocultar el panel de estado (CPU, fps, IP, audio).
+  Ctrl+F11/Ctrl+F12  Bajar / subir ciclos emulados (pasos de 2000).
+  Ctrl+F5            Captura de pantalla en /dosbox/SHOTnnnn.BMP.
+  Alt+Pause          Pausar / reanudar la emulacion.
+  Ctrl+Alt+PetSis    Reiniciar la Raspberry Pi.
 
-Para salir: escribe EXIT en la consola de DOS.
+Apagado: usa Ctrl+F9 (o escribe EXIT en DOS) y espera el mensaje de confirmacion
+antes de cortar la corriente.  Desenchufar directamente puede corromper la FAT32.
 EOF
 
 # ---------------------------------------------------------------------------
@@ -337,12 +351,16 @@ Esta tarjeta arranca asi (no vale copiar solo el .img):
   bootcode.bin, start*.elf, fixup*.dat   firmware, lo carga la GPU
   *.dtb (y overlays/ si hay)             device trees, por modelo
   config.txt                             le dice al firmware que kernel usar
-  cmdline.txt                            opciones de Circle (log, teclado)
+  cmdline.txt                            opciones de Circle (una sola linea)
+  boot.conf                              opciones del port (red, pantalla, log)
   armstub8-rpi4.bin                      obligatorio en Pi 4 si config.txt lo pide
-  kernel8-rpi4.img                       el emulador
+  kernel8.img                            el emulador para Pi 3 / Pi Zero 2
+  kernel8-rpi4.img                       el emulador para Pi 4 / CM4 / Pi 400
+  kernel_2712.img                        el emulador para Pi 5 / CM5 / Pi 500
+  firmware/ + wpa_supplicant.conf        opcionales, solo si usas Wi-Fi
 
-Todo esto lo coloca scripts/make-sd.sh.  Si copias a mano, copia TODOS los
-ficheros de esta carpeta, no solo el kernel.
+scripts/make-sd.sh coloca el kernel del modelo que hayas compilado.  Si copias
+a mano, copia TODOS los ficheros de esta carpeta, no solo el kernel.
 EOF
 
 say "Contents of the card:"

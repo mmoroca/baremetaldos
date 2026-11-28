@@ -18,10 +18,10 @@ initial_turbo=0
 # of the RAM to DOSBox.
 gpu_mem=64
 
-# HDMI: force a mode instead of letting the firmware pick, so the frame buffer
-# Circle allocates always matches what the display does.  1920x1080@60 is the
-# safest choice for a TV or a modern monitor.  Change both lines together with
-# DisplayWidth/DisplayHeight in src/kernel.cpp.
+# HDMI: force a physical output mode instead of letting the firmware guess.
+# 1920x1080@60 is the safest choice for a TV or modern monitor.  The emulator's
+# own framebuffer resolution is set separately in cmdline.txt (width=/height=,
+# copied from `display =` in boot.conf by make-sd.sh / update-sd.sh).
 hdmi_group=1
 hdmi_mode=16
 hdmi_drive=2

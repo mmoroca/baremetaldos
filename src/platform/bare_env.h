@@ -239,11 +239,6 @@ void    BareVideoSetRefreshHz (double fHz);
 ///\t   video layer falls back to 4:3.
 void    BareVideoSetSourceAspect (unsigned nAspectX, unsigned nAspectY);
 
-/// \brief Rebuild the visible parts of the frame from the last source frame.
-///\t   Used when a status line is erased over a picture the emulator is no
-///\t   longer drawing: the pixels underneath have to come from somewhere.
-void    BareVideoRepaint (void);
-
 /// \brief Presents with a null buffer: the core says "nothing changed".
 u64     BareVideoDuplicatePresents (void);
 

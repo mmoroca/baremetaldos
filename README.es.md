@@ -25,6 +25,7 @@ compila para la Pi 3, la familia Pi 4 (incluidas la 400 y la CM4) y la Pi 5.
 - [Configuración: `cmdline.txt`](#configuración-cmdlinetxt)
 - [Configuración: `config.txt` y `dosbox.conf`](#configuración-configtxt-y-dosboxconf)
 - [MIDI con SoundFont](#midi-con-soundfont)
+- [Red e IPX](#red-e-ipx)
 - [Imágenes de CD y de disquete (`IMGMOUNT`)](#imágenes-de-cd-y-de-disquete-imgmount)
 - [Teclas](#teclas)
 - [El panel de estado](#el-panel-de-estado)
@@ -43,7 +44,8 @@ compila para la Pi 3, la familia Pi 4 (incluidas la 400 y la CM4) y la Pi 5.
 Una Raspberry Pi arranca el entorno **Circle** (bare metal: sin sistema operativo), que levanta el
 framebuffer, el USB, la tarjeta SD y un dispositivo de audio. Sobre eso corre
 **DOSBox-core** - el fork libretro de DOSBox - gobernado por un frontend escrito
-para este port. La imagen del núcleo es un único `kernel8-rpi4.img` de unos 4 MB.
+para este port. La imagen del núcleo es un único fichero de unos 6 MB, nombrado
+según la placa (`kernel8-rpi4.img` en Pi 4).
 
 Lo que funciona hoy:
 
@@ -58,13 +60,14 @@ Lo que funciona hoy:
 | Governor del reloj ARM, 600 MHz en el prompt de DOS | funciona |
 | Panel de estado, capturas de pantalla, apagado seguro | funciona |
 | MIDI con SoundFont (`.sf2`) sobre MPU-401 | funciona |
+| Red Ethernet y Wi-Fi (DHCP / IP fija) e IPX sobre UDP | funciona |
 | MT-32 / MT-32 ROM | no implementado (no hay emulación de MT-32 sin sistema operativo) |
 | Imágenes de CD y de disquete en la tarjeta (`IMGMOUNT`) | funciona |
-| Unidad de CD-ROM física, red, IPX, módem | no implementado |
+| Unidad de CD-ROM física, módem telefónico | no implementado |
 | Voodoo / 3dfx | no implementado |
 
-La máquina emulada es un 486DX2-66 (23880 ciclos) salvo que `dosbox.conf` diga
-otra cosa.
+La máquina emulada es un 486DX2-66 (24000 ciclos, un 0,5 % por encima de 23880)
+salvo que se cambie en marcha o desde `[autoexec]`.
 
 ## Hardware
 
@@ -92,7 +95,8 @@ Aparte de la placa:
 * No hace falta ventilador: el governor mantiene el SoC a 600 MHz siempre que no
   se esté emulando nada.
 
-Probado en una **Raspberry Pi 400** con una pantalla HDMI de 1080p.
+Probado en **Raspberry Pi 3**, **Raspberry Pi 4B** y **Raspberry Pi 400** con
+una pantalla HDMI de 1080p (y compilado para Raspberry Pi 5).
 
 ## Inicio rápido
 
@@ -254,9 +258,11 @@ núcleo, los ficheros del firmware y el contenido de `sd/`, y la deja lista para
 arrancar. El reparto es:
 
 ```
-/            boot.conf, config.txt, cmdline.txt, kernel8-rpi4.img, firmware
-/dosbox/     dosbox.conf
-/dos/        juegos y programas - vacío; los pones tú
+/                      boot.conf, config.txt, cmdline.txt, kernel*.img, firmware
+/dosbox/               dosbox.conf, saves/, system/soundfonts/
+/dos/                  juegos y programas - vacío; los pones tú
+/firmware/             firmware Broadcom brcmfmac* opcional (solo para Wi-Fi)
+/wpa_supplicant.conf   opcional; si existe, selecciona Wi-Fi en vez de Ethernet
 ```
 
 Se desmonta la tarjeta, se pone en la Pi y se enciende. El emulador arranca en el
@@ -276,27 +282,25 @@ make card-update     # lo hace
 o directamente, con la tarjeta montada:
 
 ```bash
-sudo ./scripts/update-sd.sh /dev/sdX
-sudo ./scripts/update-sd.sh --dry-run /dev/sdX
-./scripts/update-sd.sh --stage ./sdcard     # preparar un directorio
+./scripts/update-sd.sh --dry-run
+./scripts/update-sd.sh
+./scripts/update-sd.sh --sdcard /run/media/$USER/DOSBOX
 ```
 
 Una tarjeta puede llevar además el kernel de **todas** las placas: `config.txt`
-elige uno por modelo, así que una sola tarjeta arranca en Pi 3, Pi 4 y Pi 5 si los
-tres kernels están en la raíz. El script copia por defecto el de la placa con la
-que se compiló, y copia una lista si se le pasa `KERNELS`:
+elige uno por modelo (`[pi3]`, `[pi4]`, `[pi5]`), así que una sola tarjeta
+arranca en Pi 3, Pi 4/400 y Pi 5 si las tres imágenes (`kernel8.img`,
+`kernel8-rpi4.img`, `kernel_2712.img`) están en la raíz. `scripts/make-sd.sh`
+prepara el kernel de la placa que has compilado (`RASPPI=3|4|5`); para hacer una
+tarjeta multiplaca, copia los otros `kernel*.img` compilados en sus propios
+árboles a la raíz de la tarjeta.
 
-```bash
-RASPPI=4 KERNELS="kernel8.img kernel8-rpi4.img kernel_2712.img" \
-    ./scripts/make-sd.sh --stage ./sdcard
-```
-
-Cada kernel tiene que existir en el árbol, y cada uno tiene que venir de una
-compilación de su propia placa: Circle es específico de placa en tiempo de
-compilación (`-DRASPPI` y `-mcpu` salen de `Rules.mk`, y el `configure -r` de
-`circle-stdlib` decide lo mismo en `Config.mk`), así que una compilación no puede
-producir el kernel de otra placa. El script comprueba que cada línea `kernel=` de
-`config.txt` nombre un fichero que esté en la tarjeta.
+Cada kernel tiene que venir de una compilación de su propia placa: Circle es
+específico de placa en tiempo de compilación (`-DRASPPI` y `-mcpu` salen de
+`Rules.mk`, y el `configure -r` de `circle-stdlib` decide lo mismo en
+`Config.mk`), así que una compilación no puede producir el kernel de otra placa.
+`make-sd.sh` comprueba que la línea `kernel=` de `config.txt` para la placa
+activa nombre un fichero que esté en la tarjeta.
 
 ### 3. A partir de ahí, cualquier ordenador sirve
 
@@ -338,17 +342,17 @@ donde se va la tasa de refresco.
 
 | Placa | Empieza por | Por qué | Puede subir a |
 |---|---|---|---|
-| **Pi 3** | **`800x600`** | el límite es la CPU, no la pantalla: 800x600 son 0,48 M píxeles a convertir por frame frente a los 0,92 M de 1280x720 | 1024x768 si los juegos son ligeros |
-| **Pi 4** | **`800x600` a `1280x720`** | 1280x720 es 1,5x exacto en 1080p (~55 MB/s a 60 Hz); empieza en 800x600 si la máquina emulada es un 486 rápido o un Pentium | 1920x1080 con una máquina ligera |
-| **Pi 5 y posteriores** | **`1280x720` en adelante** | hay margen para la copia; coge los píxeles | 1920x1080 |
+| **Pi 3** | **`640x480`** | VGA 1:1 con mínimo coste de escalado: sostiene 70 fps en *Monkey Island* (20000 ciclos) y DOOM IPX fluido (14000 ciclos) | `800x600` si los juegos son ligeros |
+| **Pi 4 / Pi 400** | **`1280x720`** | por defecto: nítido en 1080p, sostiene 70 fps a 24000 ciclos con el escalador rápido y DMA asíncrono | `1920x1080` con juegos ligeros |
+| **Pi 5 y posteriores** | **`1280x720` en adelante** | margen de sobra para escalado y copia | `1920x1080` |
 
-Los otros dos valores existen por algo:
+Los otros valores existen por algo:
 
 | Valor | Cuándo |
 |---|---|
 | `1920x1080` | nativo en una pantalla 1080p; el máximo de píxeles a copiar |
 | `1024x768` | monitores 4:3 y juegos de la era VGA |
-| `640x480` | VGA exacto, un píxel de salida por píxel emulado, sin escalador |
+| `800x600` | opción 4:3 más ligera para placas modestas o juegos exigentes |
 
 Si el modo se rechaza, se prueba el siguiente hacia abajo automáticamente, así que
 un valor no soportado no puede dejar una pantalla negra.
@@ -357,51 +361,86 @@ un valor no soportado no puede dejar una pantalla negra.
 > la suya, y su tamaño sale de `width=` / `height=` en `cmdline.txt`, no de aquí. Dos
 > geometrías distintas son un cambio de modo en caliente, que es lo que dejaba la
 > pantalla llena de basura. Así que gana la consola: el port se adapta a lo que
-> `cmdline.txt` le dio y, si esta línea dice otra cosa, **arranca igual** y el panel
+> `cmdline.txt` le dio y, si esta línea dice otra cosa, **arranca igual** y el log
 > dice qué fichero se usó - ver [Configuración: `cmdline.txt`](#configuración-cmdlinetxt).
 > Los scripts escriben esta línea en `cmdline.txt` al construir la tarjeta, que es
 > por lo que sigue teniendo sentido editarla aquí y relanzar
-> `scripts/update-sd.sh`; para una tarjeta que ya existe, el que manda es el otro.
+> `scripts/update-sd.sh`; para una tarjeta que ya existe, el que manda es `cmdline.txt`.
 
-> **Nota sobre el ancho del panel de estado.** El panel ocupa 118 caracteres en su
-> estado típico y hasta 133 con todos los campos al máximo, que son 1064 píxeles a
-> 8 px por carácter. En un modo más estrecho de 1088 se recortan los campos de la
-> derecha, y el último es `drop`. Usa 1280x720 o más para ver la línea entera.
+> **Nota sobre el ancho del panel de estado.** Con el campo `net <IP>` al final, el
+> panel ocupa unos 134 caracteres en uso típico y hasta ~150 en el peor caso
+> (~1200 px a 8 px por carácter). En modos más estrechos (`640x480`, `800x600`,
+> `1024x768`) se recortan los campos de la derecha (`drop`, `net`). Usa `1280x720`
+> o más para ver la línea entera.
+
+### `boot_log = auto | quiet | off`
+
+Controla cuánto del arranque se pinta **en pantalla** una vez el port toma el
+framebuffer:
+
+* **`off`** (por defecto en `sd/boot.conf`): nada en absoluto; lo primero que
+  aparece en pantalla es DOS. Los fallos de arranque siguen imprimiéndose para que
+  un error nunca parezca una placa muerta.
+* **`quiet`**: la cabecera de versión y el progreso del port, ocultando las ~40
+  líneas de configuración que emite DOSBox-core.
+* **`auto`**: todo (cabecera, progreso del port y log del core). Útil para
+  diagnosticar un problema.
+
+`boot_log` afecta **sólo a la pantalla**. Escribir el log en la tarjeta SD se
+controla aparte con `log_file`.
+
+### `log_file = off | RUTA`
+
+Vuelca el log completo de Circle (port, red, WLAN, audio y mensajes del core) a un
+fichero en la tarjeta SD, sobrescrito en cada arranque, con búfer (4 KB / 2 s) para
+no frenar la emulación y vaciado al apagar limpiamente.
+
+* **`off`** (por defecto en `sd/boot.conf`): no se abre ni se escribe ningún
+  fichero de log en la SD durante el uso normal.
+* **`SD:/dosbox.log`** (o cualquier ruta en `SD:`): activa el registro de
+  diagnóstico sin necesidad de cable USB-TTL. (Si falta `boot.conf` en la tarjeta,
+  el valor por defecto compilado es `SD:/dosbox.log`.)
+
+### `net = dhcp | off`, `ip`, `netmask`, `gateway`
+
+Configura la pila TCP/IP de Circle y el túnel IPX de DOSBox:
+
+* `net = dhcp` (por defecto): pide una dirección IPv4 por DHCP.
+* `net = off`: no arranca la pila de red en absoluto.
+* `ip = 192.168.1.50`: escribir una `ip =` desactiva DHCP automáticamente
+  (`netmask` toma `255.255.255.0` si se omite; `gateway` es opcional).
+
+Ethernet frente a Wi-Fi se elige automáticamente según el contenido de la tarjeta
+(ver [Red e IPX](#red-e-ipx)).
 
 ### `cpu_max_mhz = N`
 
-El techo que puede usar el governor del reloj, en MHz. El governor tiene tres
-niveles propios - 600 en el prompt de DOS, 1500 para los ciclos por defecto de
-DOSBox, 2000 sólo cuando los frames no caben - y esto limita la parte alta de ese
-rango. `0` (por defecto) deja que el firmware decida lo que la placa puede hacer.
-Es un techo, no una velocidad fija: el governor sigue bajando a 600 cuando no hay
-nada que ejecutar.
+El techo que puede usar el governor del reloj, en MHz. El governor construye sus
+niveles a partir del mínimo y máximo del firmware de cada placa (por ejemplo
+`600/1200` en Pi 3, `600/1500` en Pi 4B, `600/1500/1800` en Pi 400,
+`600/1500/2400` en Pi 5) y sólo baja de escalón cuando el reloj inferior puede
+sostener con holgura la carga actual. `0` (por defecto) deja que el firmware decida
+lo que la placa puede hacer. Es un techo, no una velocidad fija: el governor sigue
+bajando a 600 MHz cuando el prompt de DOS está en reposo.
 
 ### Elegir la velocidad de la CPU emulada (ciclos)
 
 `display` decide el coste de *dibujar*; `cycles` decide el coste de *emular*. Son
-los dos números que marcan la diferencia entre un juego que va y uno que da
-saltos, y están en ficheros distintos.
+los dos números que marcan la diferencia entre un juego fluido y uno que da saltos.
 
-La velocidad de la máquina emulada es `cycles` en `dosbox/dosbox.conf`:
+El valor por defecto al arrancar es **24000 ciclos** (clase 486DX2-66, holgado en
+Pi 4 / Pi 400 y Pi 5), y `cycleup`/`cycledown` en `dosbox/dosbox.conf` son `2000`
+para que una pulsación sea más o menos una generación de máquina. En una **Pi 3**,
+el rango práctico es `14000` a `20000` (por ejemplo `14000` para DOOM en red IPX,
+`20000` para *Monkey Island*).
 
-```ini
-cycles=fixed 24000     # 24000 = un 486DX2-66 (ver la tabla de abajo)
-cycleup=2000           # Ctrl+F11 y Ctrl+F12 lo mueven en este paso
-cycledown=2000
-```
+Cómo cambiar los ciclos:
 
-El valor que se entrega es 24000, un 486DX2-66, y `cycleup`/`cycledown` son 2000
-para que una pulsación sea más o menos una generación de máquina. La tarjeta lleva
-un valor por defecto; el valor en marcha se puede ajustar **de forma fina** sin
-tocar ningún fichero:
-
-- **Ctrl+F11 / Ctrl+F12** cambian los ciclos con la máquina en marcha, en pasos de
-  `cycleup` / `cycledown` (2000 con el fichero que se entrega). Encuentra el número
-  bueno en el panel y luego escríbelo en `dosbox.conf` para que sobreviva al
-  reinicio.
-- `config -set cycles=...` desde el prompt de DOS también funciona, y el core
-  considera autoritativo un cambio hecho después del arranque.
+- **En marcha:** **Ctrl+F11 / Ctrl+F12** mueven los ciclos en pasos de `cycleup` /
+  `cycledown` (`2000` con el fichero que se entrega).
+- **En el prompt de DOS o de forma permanente por tarjeta:** ejecuta
+  `config -set cycles=fixed 14000` en `C:\>`, o añade esa línea a la sección
+  `[autoexec]` de `/dosbox/dosbox.conf`.
 
 Ciclos objetivo según la CPU emulada:
 
@@ -420,20 +459,19 @@ Ciclos objetivo según la CPU emulada:
 | Pentium | 100 | 60000 |
 | Pentium | 120 | 74000 |
 
-Cómo usarla: elige la máquina que espera el juego, pon `cycles` cerca de esa cifra
-y ajusta con Ctrl+F11/F12 hasta el valor que *vaya bien*: la tabla es un punto de
-partida, no una ley, porque el limitador de frames propio del juego y la velocidad
-del anfitrión mueven la respuesta. Si el panel marca `pace` muy por debajo de lo
-que refresca el modo, se le está pidiendo a la máquina emulada más de lo que el
-anfitrión puede dar, y la respuesta es **menos ciclos o un `display` más pequeño**,
-en ese orden.
+Cómo usarla: elige la máquina que espera el juego, ajusta en marcha con
+Ctrl+F11/F12 hasta el valor que *vaya bien* y, si lo quieres fijo, pon
+`config -set cycles=fixed N` en `[autoexec]`. Si el panel marca `pace` muy por
+debajo de lo que refresca el modo (`W`), se le está pidiendo a la máquina emulada
+más de lo que el anfitrión puede dar, y la respuesta es **menos ciclos o un
+`display` más pequeño**, en ese orden.
 
-> La opción `cycles` del core es una rejilla (múltiplos de 10000 más una parte
-> "fina" en millares), así que una cifra exacta como 23880 no es expresable desde
-> la tabla de opciones del core: la tarjeta entrega 24000, que está un 0,5 % por
-> encima de un 486DX2-66 real. `cycles=fixed 23880` escrito en `dosbox.conf` **sí**
-> se respeta, porque el core parsea el fichero; en `src/platform/bare_coreopts.h`
-> está por qué esos dos caminos difieren.
+> **Por qué `[cpu] cycles=` en `dosbox.conf` se sobrescribe al arrancar.** Durante
+> `start_dosbox()`, dosbox-core ejecuta una segunda pasada de `check_variables()`
+> que recalcula `cpu/cycles` desde su tabla de opciones libretro, a la que este
+> port responde `24000` (`src/platform/bare_coreopts.h`). Un `config -set`
+> ejecutado después (en el prompt o dentro de `[autoexec]`) el core lo trata como
+> autoritativo y sí se mantiene.
 
 ### `mode = auto | performance | powersave`
 
@@ -473,7 +511,7 @@ un fichero que llegue a 2048 bytes.
 La tarjeta que construye este proyecto lleva:
 
 ```
-loglevel=4 logdev=tty1 keymap=es usbpowerdelay=500 width=1280 height=720 socmaxtemp=80
+loglevel=4 logdev=tty1 keymap=es usbpowerdelay=500 width=1280 height=720 socmaxtemp=75
 ```
 
 Son 87 bytes. `width=` y `height=` se reescriben desde `boot.conf` cada vez que se
@@ -484,11 +522,11 @@ hace o se actualiza una tarjeta.
 | Opción | Valores | Qué hace aquí |
 |---|---|---|
 | `width=` / `height=` | hasta `1920` / `1080` | **El modo de pantalla, y gana sobre `boot.conf`.** Son los píxeles a los que el port convierte cada frame emulado, así que el coste por frame es proporcional a ellos. Sin poner, Circle le pide al firmware el tamaño propio de la pantalla, que llega con el borde de overscan ya restado. La tabla de modos por placa está [más arriba](#configuración-bootconf). |
-| `loglevel=` | `0` pánico ... `4` debug, `5` traza | **Es un techo de severidad, no un filtro de destino.** `4` (el valor de Circle por defecto) enseña todo hasta debug; `0`, sólo los pánicos. **No** elige dónde va el log: lo que mantiene cuarenta mensajes del núcleo fuera de la pantalla es `boot_log = quiet` en `boot.conf`. |
+| `loglevel=` | `0` pánico ... `4` debug, `5` traza | **Es un techo de severidad, no un filtro de destino.** `4` (el valor de Circle por defecto) enseña todo hasta debug; `0`, sólo los pánicos. **No** elige dónde va el log: `boot_log = off` / `quiet` en `boot.conf` controla qué se pinta en pantalla, y `log_file = off` controla `SD:/dosbox.log`. |
 | `logdev=` | `tty1` (pantalla), `ttyS1` (UART) | Dónde escribe el logger de Circle. `tty1` en una placa sin cable serie. En una Pi 5 el UART es `ttyS11`. |
-| `keymap=` | `DE` `DV` `ES` `FR` `IT` `UK` `US` | La distribución **física** que decodifica Circle, para que el informe USB de la tecla rotulada `ñ` sea el correcto. **No tiene nada que ver** con la distribución que DOSBox entrega a la máquina emulada, que sigue siendo US salvo que `keyboardlayout` diga otra cosa en `dosbox.conf`. Este port le pasa a DOSBox códigos de uso USB y no consulta el keymap de Circle, así que la línea está para la capa de consola (el logger de Circle, la terminal) y no para la máquina emulada. |
+| `keymap=` | `DE` `DV` `ES` `FR` `IT` `UK` `US` | La distribución **física** que decodifica Circle, para que el informe USB de la tecla rotulada `ñ` sea el correcto. **No tiene nada que ver** con la distribución que DOSBox entrega a la máquina emulada, que sigue siendo US salvo que `KEYB` / `keyboardlayout` diga otra cosa en `dosbox.conf`. Este port le pasa a DOSBox códigos de uso USB y no consulta el keymap de Circle, así que la línea está para la capa de consola (el logger de Circle, la terminal) y no para la máquina emulada. |
 | `usbpowerdelay=` | `200` ... `8000` ms | Retardo entre dar corriente a un puerto y hablar con el dispositivo. Aquí `500`; súbelo si en el arranque se pierde un teclado o un pincho en una placa con hub. |
-| `socmaxtemp=` | `40` ... `85` °C | La temperatura que el governor del port trata como veto: a esa temperatura o por encima, el reloj baja un nivel. **Aquí `80`, y `80` es también el valor interno por defecto** - así que esta línea no cambia nada. Circle acepta `40`..`78`; por encima de `78` la clave la ignora Circle y sólo queda el `80` del propio port, que es el mismo número. |
+| `socmaxtemp=` | `40` ... `78` °C | La temperatura que el governor del port trata como veto térmico: al alcanzarla, el reloj baja un nivel (como mucho uno cada 2 s) y no vuelve a subir hasta enfriarse. **Mantenerla en `40`..`78`**: `CKernelOptions` de Circle rechaza cualquier valor por encima de `78` y cae silenciosamente a **`60` °C**, provocando bajadas de reloj prematuras. La tarjeta entrega `75`. |
 
 ### El resto de opciones de Circle
 
@@ -532,10 +570,13 @@ reloj es del governor, y fijarlo le quitaría la decisión.
   queda en el techo del propio DOS (65 535 clústeres de 255 sectores).  Sin tarjeta,
   valen las cifras fijas de antes.  `-freesize` y `-size` no se tocan y mandan: una
   línea de montaje que lleve cualquiera de los dos nunca la contesta la tarjeta.
-* **`core = auto|dynamic|normal`** elige el JIT. `auto` usa el intérprete en modo real
-  y pasa al recompilador dinámico en modo protegido, que es el valor por defecto y lo
-  más rápido para casi todo. `normal` fuerza el intérprete y sirve para comparar
-  comportamientos.
+* **`core = dynamic|auto|normal`** elige el JIT. `dynamic` es el valor por
+  defecto en `sd/dosbox.conf` y usa el recompilador dinámico AArch64 tanto en
+  modo real como en modo protegido. `auto` usa el intérprete en modo real y pasa
+  al JIT en modo protegido; `normal` fuerza el intérprete (útil si algún juego
+  concreto se comporta mal con el JIT).
+* **`[ipx] ipx=true`** activa el túnel IPX sobre UDP integrado de DOSBox
+  (activado por defecto en `sd/dosbox.conf`; ver [Red e IPX](#red-e-ipx)).
 ## MIDI con SoundFont
 
 Un juego de DOS que pide **General MIDI** por el MPU-401 suena con instrumentos
@@ -653,6 +694,67 @@ SF2 31559 KB: 3.2 MB/s, 9863 ms SD, 501 ms tsf (plain)
   GS/XG a bancos más allá de eso.
 - **Salida a un módulo MIDI externo**: no hay puerto MIDI serie ni USB MIDI.
 
+## Red e IPX
+
+BM-DOS incluye la pila TCP/IP de Circle (Ethernet y Wi-Fi integrada) y el túnel
+**IPX sobre UDP** de DOSBox (`C_IPX=1`, implementado sobre `CSocket` de Circle en
+`src/platform/bare_sdlnet.cpp`). Una placa con BM-DOS puede jugar partidas en red
+local contra otras placas BM-DOS (Pi 3, Pi 4/400, Pi 5) o contra DOSBox en PC
+dentro de la misma red.
+
+### Ethernet frente a Wi-Fi
+
+La interfaz se elige automáticamente según la tarjeta (`src/platform/bare_net.cpp`):
+
+* **Sin `/wpa_supplicant.conf` en la tarjeta** -> **Ethernet**.
+* **Con `/wpa_supplicant.conf` en la raíz de la tarjeta** -> **Wi-Fi (WLAN)**.
+
+Para usar Wi-Fi hacen falta dos cosas en la tarjeta SD:
+
+1. **Firmware WLAN de Broadcom** en `/firmware/` (se descarga con el Makefile de
+   Circle):
+   ```bash
+   make -C third_party/circle-stdlib/libs/circle/addon/wlan/firmware
+   # copia los ficheros brcmfmac* en /firmware/ de la tarjeta SD
+   ```
+   (Cada modelo de Pi carga los ficheros de su chip: p. ej. `brcmfmac43430-sdio.*`
+   en Pi 3, `brcmfmac43455-sdio.*` en Pi 4B / Pi 5, `brcmfmac43456-sdio.*` en Pi 400.)
+2. **`/wpa_supplicant.conf`** en la raíz de la tarjeta SD, con una línea superior
+   `country=` (obligatoria para el supplicant de Circle):
+   ```conf
+   country=ES
+   network={
+       ssid="MiRed"
+       psk="MiClave"
+   }
+   ```
+
+Por defecto `boot.conf` usa `net = dhcp` y levanta la conexión en segundo plano
+para que un cable desconectado o un router lento nunca bloqueen la entrada a DOS.
+Pulsa **`PetSis`** para ver en el panel la progresión `net ...` ->
+`net DHCP...` -> `net 192.168.x.x`. Para usar IPv4 fija, descomenta `ip =` (y
+opcionalmente `netmask =` / `gateway =`) en `/boot.conf`; para desactivar la red
+por completo, pon `net = off`.
+
+### Jugar por IPX
+
+`sd/dosbox.conf` viene con `[ipx] ipx=true`. Dentro de DOS:
+
+```dos
+rem En la máquina anfitriona (abre el puerto UDP 213):
+IPXNET STARTSERVER
+
+rem En cada cliente (usa la IP que muestra PetSis en el anfitrión):
+IPXNET CONNECT 192.168.1.50
+
+rem Diagnóstico opcional:
+IPXNET STATUS
+IPXNET PING
+```
+
+Una vez conectado, lanza el asistente IPX del juego (por ejemplo `IPXSETUP.EXE` en
+DOOM). Comprobado en hardware real entre Pi 3, Pi 4B y Pi 400.
+
 ## Imágenes de CD y de disquete (`IMGMOUNT`)
 
 No hay unidad de CD-ROM física.  Una **imagen** en la tarjeta la monta el propio
@@ -760,9 +862,9 @@ vaciado falla, dice eso en su lugar, con el código de error de la propia tarjet
 emulador nunca dibuja. Es un diagnóstico, así que viene apagado.
 
 ```
-Pi 400  4 cores  600 MHz  43C  L2/3 idle idle   pace 70/70 w62% bd70 dup 0   fr 8200us  HDMI 1397/5292  drop 0
-└─┬──┘  └──┬──┘  └──┬───┘  └┬┘  └──────┬──────┘   └───────────┬────────────┘   └──┬──┘  └────┬─────┘  └──┬─┘
-  placa  núcleos reloj    temp   governor            ritmo y avances        coste del frame audio  descartes
+Pi 400  4 cores  600 MHz  43C  L0/3 idle over0  pace 70/70 w55% bd70 dup 0  fr 5800us  HDMI 1397/5292  drop 0  net 192.168.1.50
+└─┬──┘  └──┬──┘  └──┬───┘  └┬┘  └──────┬──────┘  └───────────┬────────────┘  └──┬──┘  └────┬─────┘  └──┬─┘  └──────┬───────┘
+  placa   núcleos reloj   temp   governor            ritmo y avances         coste frame  audio    descartes      red
 ```
 
 ### `pace R/W` - lo dibujado frente a lo que el modo refresca
@@ -825,12 +927,17 @@ Dos niveles de tres (los de la placa), luego una palabra:
 `max` sobre el prompt de DOS significa que la máquina cree que está trabajando
 mientras la imagen no cambia, y eso es un fallo que merece un informe.
 
-### `dup N`, `drop N`, `HDMI n/m`
+### `dup N`, `drop N`, `HDMI n/m`, `net ...`
 
 `dup` son los frames que el core pidió repetir (la misma imagen otra vez) por
 segundo; `drop` son muestras de audio descartadas por segundo; `HDMI 1397/5292` es
 la cola del dispositivo de audio en frames de hardware. Las constantes son
 normales. Un `drop` que sube sin parar mientras el sonido entrecorta, no.
+
+`net` muestra el estado de la red: `net off` (`net = off` en `boot.conf`),
+`net ...` (levantando enlace / asociación Wi-Fi), `net DHCP...` (enlace activo,
+esperando dirección DHCP) o `net 192.168.x.x` (listo, con la dirección IPv4 de la
+placa).
 
 ## Cómo funciona
 
@@ -839,19 +946,25 @@ como core libretro, así que espera un anfitrión que registre callbacks (vídeo
 audio, entrada, entorno, log) y llame a `retro_run()` una vez por frame. Todo lo
 que hay debajo es de este port:
 
-* `src/kernel.cpp` - la aplicación Circle: orden de arranque, bucle de frames, el
-  pacer, el panel de estado.
+* `src/kernel.cpp` - la aplicación Circle: orden de arranque, inicio de red, bucle
+  de frames, el pacer, el panel de estado.
 * `src/platform/bare_libretro.cpp` - el frontend libretro: callbacks, opciones,
   teclas, apagado.
-* `src/platform/bare_video.cpp` - framebuffer, escalado, relación de aspecto, los
-  huecos del panel, capturas.
+* `src/platform/bare_video.cpp` - framebuffer, escalado rápido, presentación por
+  DMA asíncrono con doble búfer, relación de aspecto, ranuras del panel, capturas.
 * `src/platform/bare_audio.cpp` - salida HDMI y PWM, remuestreo.
 * `src/platform/bare_thread.cpp` - el sustituto monohilo del hilo del emulador de
   DOSBox-core, sobre el planificador cooperativo de Circle.
 * `src/platform/bare_sysinfo.cpp` y `governor_policy.h` - el governor del reloj
-  ARM, su tabla de niveles y sus reglas de decisión.
+  ARM, su tabla de niveles y sus reglas de holgura proporcional.
 * `src/platform/bare_dynarec.cpp` - la caché de código que necesita el JIT y que
   el hardware sin sistema operativo no da por sí solo.
+* `src/platform/bare_net.{h,cpp}` y `bare_sdlnet.{h,cpp}` - selección Ethernet /
+  WLAN y capa `SDL_net` UDP sobre `CSocket` de Circle para IPX.
+* `src/platform/bare_logtee.{h,cpp}` - copia con búfer del log a la tarjeta SD
+  (`log_file =`).
+* `src/platform/bare_freespace.cpp` y `bare_space.h` - espacio libre real de `C:`
+  mediante `f_getfree()` de FatFs.
 * `src/platform/bare_storage.h` - el vaciado de la tarjeta, que es lo que hace de
   `Ctrl+F9` una forma segura de parar la máquina.
 
@@ -860,15 +973,16 @@ Tres decisiones explican el resto:
 1. **El ritmo es el del modo, no 60.** Con `RUN_SYNC` el core vuelve de
    `retro_run()` una vez por frame emulado, así que un modo de texto de 70 Hz
    vuelve 70 veces por segundo. Marcarlo a 60 haría correr la máquina un 17 % más
-   rápido, y ningún número de ciclos lo arregla, porque los ciclos deciden cuánto
+   lenta, y ningún número de ciclos lo arregla, porque los ciclos deciden cuánto
    trabajo cabe en un frame, no cuántos frames ocurren por segundo.
 2. **El reloj se decide en marcha.** El governor arranca a 600 MHz, mide el coste
-   de cada frame contra el presupuesto que implica el modo, y sube sólo cuando los
-   frames no caben - y sólo mientras la imagen cambia de verdad.
+   de cada frame contra el presupuesto que implica el modo, sube sólo cuando los
+   frames no caben mientras la imagen cambia, y baja sólo cuando el escalón
+   inferior puede sostener la carga con holgura (`75 % × inferior/actual`).
 3. **Todo lo que se puede probar en un PC se prueba en un PC.** La compilación
-   tiene más de 300 comprobaciones en el anfitrión, contra dobles de Circle y
-   FatFs, porque un check que necesita la placa es un check que se ejecuta dos
-   veces por semana.
+   tiene más de 600 comprobaciones en el anfitrión repartidas en 16 objetivos de
+   `check-host`, contra dobles de Circle y FatFs, porque un check que necesita la
+   placa es un check que se ejecuta dos veces por semana.
 
 ## Pruebas
 
@@ -878,27 +992,32 @@ make check           # sólo rutas de inclusión y cabeceras
 make distclean       # borra build/ y third_party/ (conserva opt/)
 ```
 
-`check-host` es un conjunto de programas y scripts pequeños:
+`check-host` ejecuta 16 objetivos:
 
 | Objetivo | Qué comprueba |
 |---|---|
 | `check-platform` | los símbolos que promete `bare_env.h` frente a los que definen los ficheros de plataforma |
-| `check-kernel` | que `kernel.cpp` compile contra un doble de circle-stdlib |
+| `check-kernel` | que `kernel.cpp` y los módulos de plataforma compilen limpios contra dobles de Circle |
 | `check-bootconf` | el parser de `/boot.conf`, con ficheros que la gente escribe de verdad |
+| `check-logtee` | la copia con búfer del log a SD (`bare_logtee.cpp`) |
+| `check-net` | selección Ethernet/WLAN, formato IPv4 y estados del panel (`bare_net.cpp`) |
+| `check-sdlnet` | la capa `SDL_net` UDP de IPX contra stubs en el anfitrión |
 | `check-scaling` | relación de aspecto y uso de pantalla del escalador, por modo |
 | `check-dynarec` | el recorrido de tablas de página que hace ejecutable la caché del JIT |
 | `check-coreopts` | los ciclos de CPU que el frontend le pide al core |
+| `check-status` | formato y ajuste de líneas de la capa de estado |
+| `check-sf2reader` | el lector del `.sf2` que va en el binario, sobre ficheros que escribe el propio test |
 | `check-resample` | el filtro de imagen, contra patrones con respuesta conocida |
-| `check-storage` | la secuencia de vaciado de la tarjeta, contra un FatFs falso |
-| `check-governor` | la tabla de niveles del governor y sus reglas de decisión |
+| `check-storage` | la secuencia de vaciado de la tarjeta y la aritmética de espacio libre de 16 bits, contra un FatFs falso |
+| `check-governor` | la tabla de niveles del governor, el umbral de holgura proporcional y las reglas de reposo |
 | `check-portorder` | cuándo puede anunciarse el puerto de juegos |
 | `check-dynarec-hook` | el hook del JIT, compilado contra las fuentes reales del core |
-| `check-sources` | la lista de fuentes de este Makefile frente a la de DOSBox-core |
-| `check-sf2reader` | el lector del `.sf2` que va en el binario, sobre ficheros que escribe el propio test |
 
-`check-dynarec-hook` y `check-sources` necesitan `third_party/dosbox-core`; sin él
-informan **OMITIDO con estado distinto de cero**, a propósito. Un check que no
-puede mirar no es un check que pasa.
+Además existen `make check-sources` (compara la lista de fuentes de este Makefile
+con la de DOSBox-core) y `make check-rev` (comprueba `DOSBOX_REV` y los cinco
+`patches/dosbox-core/*.patch`). `check-dynarec-hook` y `check-sources` necesitan
+`third_party/dosbox-core`; sin él informan **OMITIDO con estado distinto de cero**,
+a propósito. Un check que no puede mirar no es un check que pasa.
 
 ## Problemas típicos
 
@@ -910,12 +1029,13 @@ puede mirar no es un check que pasa.
 superior; ver [Entorno de compilación](#entorno-de-compilación). `make version` dice
 qué compilador está usando el build.
 
-**Un juego va demasiado lento.** Es la CPU emulada, no el port. Los ciclos los
-responde el port, no se leen de `dosbox.conf` (el core reescribe esa variable
-desde su tabla de opciones durante el arranque), así que cambiar `cycles` ahí no
-hace nada. Si el panel muestra el reloj cayendo a 600 MHz mientras el juego sigue
-pidiendo fotogramas, eso es otro fallo: ver
-[la nota sobre el reloj en una Pi 3](#el-reloj-en-una-pi-3).
+**Un juego va demasiado lento.** Ajusta la velocidad de la CPU emulada en marcha
+con **Ctrl+F11 / Ctrl+F12**, o fíjala de forma permanente añadiendo
+`config -set cycles=fixed 14000` (por ejemplo en una Pi 3) a `[autoexec]` en
+`/dosbox/dosbox.conf` - editar sólo `[cpu] cycles=` no se mantiene porque
+dosbox-core lo sobrescribe desde sus opciones del core al arrancar. Si aun así
+faltan frames, baja `display` (y `width=`/`height=` en `cmdline.txt`), por ejemplo
+a `640x480`.
 
 **La imagen no llena la pantalla.** Es la relación de aspecto respetándose. Un modo
 320x200 es 4:3 en el hardware original, y estirarlo a 16:9 está mal. Usa
@@ -925,13 +1045,13 @@ pidiendo fotogramas, eso es otro fallo: ver
 port: `hdmi_drive=2` ya está en `config.txt`, y el port elige el jack cuando el
 HDMI no tiene altavoces. `make AUDIO_DEVICE=pwm` fuerza el jack.
 
-**El panel de estado se recorta por la derecha.** El modo es más estrecho de 1088
+**El panel de estado se recorta por la derecha.** El modo es más estrecho de 1280
 píxeles; ver [la nota sobre el ancho del panel](#display--anchoxalto).
 
 **Va acelerado y los ciclos no lo arreglan.** Mira `bd` en el panel: si está por
 encima de `W`, la máquina emulada avanza más rápido que su propio modo y la
 evidencia está en el panel, no en el número de ciclos. Incluye la línea entera del
-panel en cualquier informe.
+panel en cualquier informe (o activa `log_file = SD:/dosbox.log` en `boot.conf`).
 
 ## Estructura del repositorio
 
@@ -1024,17 +1144,20 @@ parte de eso es la máquina emulada **durmiendo** en su propio temporizador - as
 un prompt parece un frame que costó tres presupuestos. Eso es lo que mantenía una
 Pi 3 a 1200 MHz sobre una pantalla que no hacía nada, a 63 °C.
 
-Los contadores obvios son peores de lo que parece. Una máquina sana lee `pace 30/60`
-o `35/70` con todo fluido, y un juego que repite su imagen - menús, barras de estado,
-el hueco entre dos tics - se ve **igual** que un prompt a través de `pace`, de `bd` o
-de su cociente. Se probaron dos reglas y las dos fallaron en la placa: «frame
-idéntico es reposo» (bajaba el prompt, y también DOOM, y el audio se cortaba) y
-«idéntico **y** barato es reposo» (DOOM bien, prompt clavado arriba).
+Los contadores obvios son peores de lo que parece: un juego que repite su imagen -
+menús, barras de estado, el hueco entre dos tics - se ve **igual** que un prompt
+con cualquier métrica de un solo fotograma (`pace`, `bd` o `fr`). Se probaron dos
+reglas y las dos fallaron en la placa: «frame idéntico es reposo» (bajaba el
+prompt, y también DOOM, y el audio se cortaba) y «idéntico **y** barato es reposo»
+(DOOM bien, prompt clavado arriba).
 
 Lo que los separa es la **duración**: un prompt de DOS deja la pantalla literalmente
 idéntica durante minutos, y un juego repinta algo en segundos. Así que la regla
-espera diez segundos antes de llamar reposo a una pantalla quieta. No es listo, es
-observable, y equivocarse cuesta un nivel durante tres segundos.
+espera diez segundos (`700` frames a 70 Hz, calculando el hash directo sobre los
+píxeles de origen sin copia) antes de llamar reposo a una pantalla quieta. Y en
+activo, bajar desde un reloj alto usa un **umbral de holgura proporcional**
+(`75 % × inferior/actual`) para que una Pi 3 a 1200 MHz nunca baje a 600 MHz salvo
+que la carga también quepa con holgura a 600 MHz.
 
 ### Aquí no se usa más de un núcleo
 
@@ -1077,17 +1200,17 @@ la imagen; `LICENSE` es el texto literal de la GPL-3.0, y nada más.
 
 ### El reloj en una Pi 3
 
-En una Pi 3 el reloj ARM lo manda el firmware: 600 MHz, 1200 MHz y 1,4 GHz son sus
-escalones, y se mueve entre ellos por su cuenta. El port pide una frecuencia y el
-firmware puede conceder otra: el panel muestra lo que el reloj *es*, no lo que se
-pidió. Si marca 600 MHz mientras el emulador está claramente ocupado, el juego va
-a la velocidad que permite el reloj y el sonido se entrecorta.
+En una Pi 3 el firmware expone dos escalones de reloj ARM (`600 MHz` y `1200 MHz`,
+o `1400 MHz` en una Pi 3B+). El governor arranca a `600 MHz`, sube al nivel
+superior cuando los frames pasan del 90 % del presupuesto, y sólo vuelve a
+`600 MHz` tras 10 segundos de pantalla quieta o cuando el coste del frame baja del
+umbral de holgura proporcional (`37 %` del presupuesto a 1200 MHz, equivalente a
+menos del 75 % a 600 MHz).
 
-El veto térmico del governor no es la causa cuando el panel marca 60 °C o menos:
-empieza a 80 °C, y `socmaxtemp=` en `cmdline.txt` sólo puede *bajarlo* (el rango
-aceptado es 40-78). Poner `cpu_max_mhz` en `boot.conf` elimina el escalón entre
-los niveles del governor, lo que hace el fallo más fácil de ver, pero no lo
-arregla.
+Para el veto térmico, `socmaxtemp=` en `cmdline.txt` debe mantenerse en el rango
+que acepta Circle (`40`-`78`; `sd/cmdline.txt` entrega `75`). Un valor por encima
+de `78` hace que `CKernelOptions` de Circle caiga a `60` °C, recortando el reloj
+antes de tiempo.
 
 ### Parches a código de terceros
 
@@ -1098,7 +1221,7 @@ de su árbol:
 | Juego | Árbol | Lo aplica |
 |---|---|---|
 | `patches/*.patch` | Circle (dentro de circle-stdlib) | `scripts/setup.sh` |
-| `patches/dosbox-core/*.patch` | dosbox-core | `make fetch` |
+| `patches/dosbox-core/*.patch` | dosbox-core | `make fetch` y cada `make` (`core-patch`) |
 
 **Los dos se aplican solos**, y aplicar un parche dos veces no es un error: cada
 paso pregunta primero `git apply --reverse --check` y se salta lo que ya está en el
@@ -1137,8 +1260,9 @@ Si Circle se mueve y un parche ya no encaja, `setup.sh` se para con el comando
 `git apply --check` exacto que hay que ejecutar, en vez de compilar un kernel al
 que le falta el arreglo.
 
-El juego de dosbox-core son cuatro parches: tres sobre lo que cuesta un byte
-copiado y uno sobre un número que DOS lee.
+El juego de dosbox-core son **cinco parches**: tres sobre lo que cuesta copiar
+desde imágenes, uno sobre el espacio libre real de `C:` y uno para evitar líneas
+de log duplicadas en el OSD.
 
 * `0001-imgmount-read-contiguous-sectors.patch` - `CDROM_Interface_Image::ReadSectors()`
   le pedía a la imagen un sector cada vez: `seek` + `read` de `sectorSize` bytes,
@@ -1160,10 +1284,16 @@ copiado y uno sobre un número que DOS lee.
   (`-t cdrom`); éste le da a `isoFile::Read()` una tirada entera de sectores en una
   sola lectura, y los sectores parciales de los extremos siguen pasando por la caché
   de un sector.
+* `0004-drive-local-real-free-space.patch` - un `MOUNT` de directorio sin
+  `-freesize` ni `-size` pregunta al port (`bare_freespace.cpp` / `f_getfree()` de
+  FatFs) por el espacio libre real de la tarjeta SD en lugar de devolver una
+  geometría fija inventada. `-freesize` y `-size` siguen mandando si se especifican.
+* `0005-osd-does-not-log.patch` - añade `retro::showOsdQuiet()` para los mensajes
+  de cambio de ciclos (`Ctrl+F11`/`Ctrl+F12`) en `cpu.cpp`, de modo que se muestren
+  en el OSD sin duplicar el `LOG_MSG()` ya emitido justo encima.
 
-Los tres parches cambian cuántas veces se le piden a la imagen los bytes de en
-medio.  Ninguno cambia lo que ve DOS por lo demás: mismo directorio, mismos
-ficheros, mismos mensajes de error.
+Ninguno cambia lo que ve DOS por lo demás: mismo directorio, mismos ficheros,
+mismos mensajes de error.
 
 ## Agradecimientos
 
