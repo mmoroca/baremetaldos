@@ -23,10 +23,8 @@
 // <cstdio>, <cstdarg> and <cstring>.  scripts/hostcheck/bootconf_test.cpp
 // includes this header directly and feeds it the files people actually write.
 //
-// If you are about to #include this from a second translation unit: don't.  It
-// has non-inline functions on purpose (static would mean a copy per unit and a
-// -Wunused-function the moment one unit does not use it).  kernel.cpp is its
-// only client.
+// If you include this from more than one translation unit, every helper below
+// is `static inline` so linking never sees duplicate definitions.
 //
 // The format is deliberately dull: one "key = value" per line, '#' comments,
 // anything unknown ignored but reported.  A config parser that can fail is a
@@ -34,11 +32,6 @@
 //
 #ifndef BM_DOS_BOOT_CONFIG_H
 #define BM_DOS_BOOT_CONFIG_H
-//
-// This file is original to BM-DOS unless stated otherwise, and is distributed
-// under the GNU General Public License version 3.  The binary it is part of
-// links Circle and DOSBox-core (both GPL), so GPL-3.0 is what it inherits.
-// See LICENSE in the repository root.
 
 #include <cstdio>
 #include <cstdarg>
@@ -124,6 +117,23 @@ struct TBootConfig
 	// card that is finished, not for one being worked on.
 	char BootLog[8];		// "auto", "quiet", "off"
 
+	// Mirror of CLogger into a file on the SD card (default "SD:/dosbox.log").
+	// log_file = off sets bHaveLogFile = false and leaves logging screen-only.
+	bool bHaveLogFile;
+	char LogFile[64];
+
+	// Network settings (for Circle's stack and IPX).
+	//   net = dhcp | off   (default dhcp: bNetOff = false)
+	//   ip = A.B.C.D       presence of an IP switches from DHCP to fixed IP
+	//   netmask / gateway  optional, meaningful only with ip
+	bool bNetOff;
+	bool bHaveIP;
+	unsigned char IPAddress[4];
+	bool bHaveNetMask;
+	unsigned char NetMask[4];
+	bool bHaveGateway;
+	unsigned char Gateway[4];
+
 	// What the file said that could not be used.  ReadBootConfig is a plain
 	// function on purpose (it runs before anything else exists and has no
 	// business touching the kernel), so it cannot call CKernel::Report();
@@ -132,7 +142,7 @@ struct TBootConfig
 	char Warning[96];
 };
 
-void Trim (char *p)
+static inline void Trim (char *p)
 {
 	// Leading and trailing spaces, in place.  Written out because strtok() on a
 	// const string and strdup() on a bare metal board are both traps.
@@ -158,7 +168,7 @@ void Trim (char *p)
 // One complaint per file is enough: the first one is the one to fix, and the
 // buffer is 96 bytes because Report's own line buffer is 160 and the overlay
 // truncates anyway.  Kept dumb on purpose.
-void BootConfigWarn (TBootConfig *pConfig, const char *pFormat, ...)
+static inline void BootConfigWarn (TBootConfig *pConfig, const char *pFormat, ...)
 {
 	if (pConfig->Warning[0] != '\0')
 	{
@@ -171,7 +181,53 @@ void BootConfigWarn (TBootConfig *pConfig, const char *pFormat, ...)
 	va_end (Args);
 }
 
-void ReadBootConfig (TBootConfig *pConfig)
+// Strict dotted-quad IPv4 parser: four decimal octets 0..255, no sign, no
+// whitespace, no trailing characters.  Written by hand so we do not depend on
+// inet_aton() (absent on bare metal / different across hosts).
+static inline bool ParseIPv4 (const char *pText, unsigned char Out[4])
+{
+	if (pText == nullptr || *pText == '\0')
+	{
+		return false;
+	}
+
+	const char *p = pText;
+	for (unsigned i = 0; i < 4; i++)
+	{
+		if (*p < '0' || *p > '9')
+		{
+			return false;
+		}
+
+		unsigned nVal = 0;
+		unsigned nDigits = 0;
+		while (*p >= '0' && *p <= '9')
+		{
+			nVal = nVal * 10u + static_cast<unsigned> (*p - '0');
+			nDigits++;
+			if (nVal > 255u || nDigits > 3u)
+			{
+				return false;
+			}
+			p++;
+		}
+
+		Out[i] = static_cast<unsigned char> (nVal);
+
+		if (i < 3)
+		{
+			if (*p != '.')
+			{
+				return false;
+			}
+			p++;
+		}
+	}
+
+	return *p == '\0';
+}
+
+static inline void ReadBootConfig (TBootConfig *pConfig)
 {
 	pConfig->nWidth = DefaultDisplayWidth;
 	pConfig->nHeight = DefaultDisplayHeight;
@@ -179,6 +235,15 @@ void ReadBootConfig (TBootConfig *pConfig)
 	pConfig->nCPUMaxMHz = 0;
 	strcpy (pConfig->Mode, "auto");
 	strcpy (pConfig->BootLog, "auto");
+	pConfig->bHaveLogFile = true;
+	strcpy (pConfig->LogFile, "SD:/dosbox.log");
+	pConfig->bNetOff = false;
+	pConfig->bHaveIP = false;
+	memset (pConfig->IPAddress, 0, sizeof pConfig->IPAddress);
+	pConfig->bHaveNetMask = false;
+	memset (pConfig->NetMask, 0, sizeof pConfig->NetMask);
+	pConfig->bHaveGateway = false;
+	memset (pConfig->Gateway, 0, sizeof pConfig->Gateway);
 	pConfig->Warning[0] = '\0';
 
 	FILE *pFile = fopen (BOOT_CONFIG, "r");
@@ -281,6 +346,77 @@ void ReadBootConfig (TBootConfig *pConfig)
 			{
 				BootConfigWarn (pConfig, "boot.conf: unknown boot_log \"%s\""
 					" (auto|quiet|off)", pValue);
+			}
+		}
+		else if (strcmp (pKey, "log_file") == 0)
+		{
+			if (strcmp (pValue, "off") == 0)
+			{
+				pConfig->bHaveLogFile = false;
+				pConfig->LogFile[0] = '\0';
+			}
+			else if (pValue[0] == '\0' || strlen (pValue) >= sizeof pConfig->LogFile)
+			{
+				BootConfigWarn (pConfig, "boot.conf: invalid log_file \"%s\"", pValue);
+			}
+			else
+			{
+				pConfig->bHaveLogFile = true;
+				strcpy (pConfig->LogFile, pValue);
+			}
+		}
+		else if (strcmp (pKey, "net") == 0)
+		{
+			if (strcmp (pValue, "dhcp") == 0)
+			{
+				pConfig->bNetOff = false;
+			}
+			else if (strcmp (pValue, "off") == 0)
+			{
+				pConfig->bNetOff = true;
+			}
+			else
+			{
+				BootConfigWarn (pConfig, "boot.conf: unknown net \"%s\" (dhcp|off)", pValue);
+			}
+		}
+		else if (strcmp (pKey, "ip") == 0)
+		{
+			unsigned char Addr[4];
+			if (ParseIPv4 (pValue, Addr))
+			{
+				memcpy (pConfig->IPAddress, Addr, sizeof Addr);
+				pConfig->bHaveIP = true;
+			}
+			else
+			{
+				BootConfigWarn (pConfig, "boot.conf: cannot read ip \"%s\"", pValue);
+			}
+		}
+		else if (strcmp (pKey, "netmask") == 0)
+		{
+			unsigned char Addr[4];
+			if (ParseIPv4 (pValue, Addr))
+			{
+				memcpy (pConfig->NetMask, Addr, sizeof Addr);
+				pConfig->bHaveNetMask = true;
+			}
+			else
+			{
+				BootConfigWarn (pConfig, "boot.conf: cannot read netmask \"%s\"", pValue);
+			}
+		}
+		else if (strcmp (pKey, "gateway") == 0)
+		{
+			unsigned char Addr[4];
+			if (ParseIPv4 (pValue, Addr))
+			{
+				memcpy (pConfig->Gateway, Addr, sizeof Addr);
+				pConfig->bHaveGateway = true;
+			}
+			else
+			{
+				BootConfigWarn (pConfig, "boot.conf: cannot read gateway \"%s\"", pValue);
 			}
 		}
 		else if (strcmp (pKey, "mode") == 0)

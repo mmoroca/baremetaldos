@@ -46,11 +46,14 @@
 #include <circle/types.h>
 #include <circle/bcmframebuffer.h>
 #include <circle/chargenerator.h>
+#include <circle/logger.h>
+#include <circle/memory.h>
 #include <circle/synchronize.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Stand-ins for the Circle objects bare_video.cpp talks to.
@@ -59,9 +62,63 @@ static u32     *g_pPixels  = nullptr;
 static unsigned g_nWidth   = 0;
 static unsigned g_nHeight  = 0;
 static unsigned g_nPitch   = 0;
+static unsigned g_nSetAreaCalls = 0;
+static CDisplay::TArea g_LastArea = { 0, 0, 0, 0 };
+static const void *g_pLastAreaPixels = nullptr;
+static int g_nLastHeapType = -1;
+static size_t g_nFakeLowHeapFree = 128u * 1024u * 1024u;
+static bool g_bDeferDMA = false;
+static CDisplay::TAreaCompletionRoutine *g_pPendingRoutine = nullptr;
+static void *g_pPendingParam = nullptr;
+static u64 g_nFakeMicros = 0;
+
+static CMemorySystem g_FakeMem;
+CMemorySystem *CMemorySystem::Get (void) { return &g_FakeMem; }
+size_t CMemorySystem::GetHeapFreeSpace (int) const { return g_nFakeLowHeapFree; }
+void *CMemorySystem::HeapAllocate (size_t nSize, int nType)
+{
+	g_nLastHeapType = nType;
+	return std::malloc (nSize);
+}
+void CMemorySystem::HeapFree (void *pBlock) { std::free (pBlock); }
+
+static CLogger g_FakeLogger;
+CLogger *CLogger::Get (void) { return &g_FakeLogger; }
+void CLogger::Write (const char *, TLogSeverity, const char *, ...) {}
 
 CBcmFrameBuffer::CBcmFrameBuffer (unsigned, unsigned, unsigned, unsigned, unsigned, unsigned) {}
 boolean CBcmFrameBuffer::Initialize (void) { return TRUE; }
+void CBcmFrameBuffer::SetArea (const TArea &rArea, const void *pPixels,
+			       TAreaCompletionRoutine *pRoutine, void *pParam)
+{
+	g_nSetAreaCalls++;
+	g_LastArea = rArea;
+	g_pLastAreaPixels = pPixels;
+
+	const unsigned nW = rArea.x2 - rArea.x1 + 1u;
+	const unsigned nH = rArea.y2 - rArea.y1 + 1u;
+	const u32 *pSrc = static_cast<const u32 *> (pPixels);
+	const unsigned nPitchWords = g_nPitch / 4u;
+	for (unsigned y = 0; y < nH; y++)
+	{
+		std::memcpy (g_pPixels + (rArea.y1 + y) * nPitchWords + rArea.x1,
+			     pSrc + y * nW,
+			     nW * sizeof (u32));
+	}
+
+	if (pRoutine != nullptr)
+	{
+		if (g_bDeferDMA)
+		{
+			g_pPendingRoutine = pRoutine;
+			g_pPendingParam = pParam;
+		}
+		else
+		{
+			(*pRoutine) (pParam);
+		}
+	}
+}
 u32 CBcmFrameBuffer::GetWidth (void) const { return g_nWidth; }
 u32 CBcmFrameBuffer::GetHeight (void) const { return g_nHeight; }
 u32 CBcmFrameBuffer::GetVirtWidth (void) const { return g_nWidth; }
@@ -74,6 +131,12 @@ uintptr CBcmFrameBuffer::GetBuffer (void) const
 	return reinterpret_cast<uintptr> (g_pPixels);
 }
 boolean CBcmFrameBuffer::SetVirtualOffset (u32, u32) { return TRUE; }
+
+u64 BareMicros (void)
+{
+	g_nFakeMicros += 100u;
+	return g_nFakeMicros;
+}
 
 // Circle's real font is 8x16.  The glyph here is deliberately trivial: one full
 // row and two vertical edges, enough to see that a character was drawn at a
@@ -296,6 +359,172 @@ int main (void)
 	Check (BandHasInk (nLinesSmall - 1), "la ultima fila que cabe lleva texto");
 	Check (BandIsBlank (nLinesSmall) || nLinesSmall == STATUS_MAX_LINES,
 	       "nada se escribe por debajo de la ultima fila");
+
+	std::printf ("\n[6] PresentVisible compone en HEAP_LOW alineado a 64 B y vuelca con SetArea\n");
+	SetMode (640, 480);
+	s_nSrcWidth = 0;
+	s_nSrcHeight = 0;
+	g_nSetAreaCalls = 0;
+	g_nLastHeapType = -1;
+	static u32 FakeSrc[320 * 200];
+	for (unsigned i = 0; i < 320u * 200u; i++)
+	{
+		FakeSrc[i] = 0x00112233u;
+	}
+	BareVideoPresent (FakeSrc, 320, 200, 320u * sizeof (u32));
+	Check (g_nSetAreaCalls == 1, "PresentVisible llama a CBcmFrameBuffer::SetArea una vez");
+	Check (g_nLastHeapType == HEAP_LOW, "el buffer intermedio DMA se reserva en HEAP_LOW (< 1 GB)");
+	Check ((reinterpret_cast<uintptr> (g_pLastAreaPixels) & 63u) == 0u,
+	       "el puntero pasado a SetArea esta alineado a linea de cache (64 B)");
+	Check (g_LastArea.x1 == s_nDstX && g_LastArea.x2 == s_nDstX + s_nDstWidth - 1u
+	       && g_LastArea.y1 == s_nDstY && g_LastArea.y2 == s_nDstY + s_nDstHeight - 1u,
+	       "SetArea recibe el rectangulo destino exacto (coordenadas inclusivas)");
+	Check (Pixel (s_nDstX + s_nDstWidth / 2u, s_nDstY + s_nDstHeight / 2u) == 0x00112233u,
+	       "los pixeles escalados llegan integros al framebuffer destino");
+	Check (Pixel (s_nDstX + 10u, 460) == 0u,
+	       "la franja inferior reservada para el panel queda intacta");
+	unsigned nScaleUs = 0, nBlitUs = 0;
+	BareVideoTimingTake (&nScaleUs, &nBlitUs);
+	Check (nScaleUs > 0 && nBlitUs > 0, "BareVideoTimingTake devuelve tiempos de escalado y blit");
+	BareVideoTimingTake (&nScaleUs, &nBlitUs);
+	Check (nScaleUs == 0 && nBlitUs == 0, "BareVideoTimingTake reinicia los acumuladores");
+
+	std::printf ("\n[6b] doble buffer DMA asincrono alterna punteros y degrada limpiamente en Pi 3\n");
+	{
+		Check (s_nScaledBufCount == 2u, "con HEAP_LOW holgado reserva 2 buffers para DMA asincrono");
+		const void *pBufFirst = g_pLastAreaPixels;
+
+		// Defer DMA completion on frame 1 so it stays in flight while frame 2 starts.
+		g_bDeferDMA = true;
+		g_pPendingRoutine = nullptr;
+		for (unsigned i = 0; i < 320u * 200u; i++) FakeSrc[i] = 0x00445566u;
+		BareVideoPresent (FakeSrc, 320, 200, 320u * sizeof (u32));
+		const void *pBufSecond = g_pLastAreaPixels;
+		Check (pBufSecond != pBufFirst, "el segundo frame usa el buffer alterno en doble buffering");
+		Check (s_nDMABusy == 1u && g_pPendingRoutine != nullptr,
+		       "SetArea asincrono vuelve sin esperar mientras el DMA sigue en curso");
+
+		// Complete pending DMA before the next present (as the IRQ does during DOSBox).
+		g_pPendingRoutine (g_pPendingParam);
+		g_pPendingRoutine = nullptr;
+		Check (s_nDMABusy == 0u, "el callback de fin de DMA limpia s_nDMABusy");
+		g_bDeferDMA = false;
+
+		// Tight HEAP_LOW (5.5 MB: fits 1x999 KB + 4 MB guard, not 2x999 KB + 4 MB): 1 sync buffer.
+		FreeScaledBuffers ();
+		s_bScaledAllocFailed = FALSE;
+		g_nFakeLowHeapFree = 5600u * 1024u;
+		BareVideoPresent (FakeSrc, 320, 200, 320u * sizeof (u32));
+		Check (s_nScaledBufCount == 1u && s_nDMABusy == 0u,
+		       "con HEAP_LOW justo degrada a 1 buffer sincrono sin perder DMA");
+
+		// Very tight HEAP_LOW (2 MB < 4 MB guard): direct FB writes, 0 buffers.
+		FreeScaledBuffers ();
+		s_bScaledAllocFailed = FALSE;
+		g_nFakeLowHeapFree = 2048u * 1024u;
+		const unsigned nCallsBefore = g_nSetAreaCalls;
+		BareVideoPresent (FakeSrc, 320, 200, 320u * sizeof (u32));
+		Check (s_nScaledBufCount == 0u && g_nSetAreaCalls == nCallsBefore,
+		       "bajo el guard de 4 MB cae a escritura directa al framebuffer");
+		g_nFakeLowHeapFree = 128u * 1024u * 1024u;
+		s_bScaledAllocFailed = FALSE;
+	}
+
+	std::printf ("\n[7] tabla horizontal precalculada y MixRow SWAR coinciden con la referencia\n");
+	{
+		struct TScaleCase
+		{
+			unsigned nSrcW;
+			unsigned nDstW;
+			EHorizMode eExpected;
+		};
+		const TScaleCase Cases[] = {
+			{ 320, 584, Horiz2Tap },
+			{ 320, 912, Horiz2Tap },
+			{ 640, 584, Horiz3Tap },
+			{ 720, 584, Horiz3Tap },
+			{ 640, 640, HorizIdentity },
+			{ 640, 100, HorizBox },
+		};
+		for (const auto &Case : Cases)
+		{
+			EnsureHorizTable (Case.nSrcW, Case.nDstW);
+			char Msg[128];
+			std::snprintf (Msg, sizeof Msg, "%u -> %u selecciona el modo esperado",
+				       Case.nSrcW, Case.nDstW);
+			Check (s_eHorizMode == Case.eExpected, Msg);
+
+			std::vector<u32> Src (Case.nSrcW);
+			std::vector<u32> Ref (Case.nDstW);
+			std::vector<u32> Fast (Case.nDstW + 2u, 0xDEADBEEFu);
+
+			// Flat white & arbitrary colour must survive exact.
+			for (unsigned i = 0; i < Case.nSrcW; i++)
+			{
+				Src[i] = 0x00FFFFFFu;
+			}
+			ResampleRowFast (Src.data (), Case.nSrcW, Fast.data (), Case.nDstW);
+			bool bFlatOk = (Fast[Case.nDstW] == 0xDEADBEEFu);
+			for (unsigned i = 0; i < Case.nDstW; i++)
+			{
+				if (Fast[i] != 0x00FFFFFFu) bFlatOk = false;
+			}
+			std::snprintf (Msg, sizeof Msg, "%u -> %u conserva blanco puro exacto y sin desborde",
+				       Case.nSrcW, Case.nDstW);
+			Check (bFlatOk, Msg);
+
+			// High-contrast alternating pattern + ramp vs reference ResampleRowBox().
+			for (unsigned i = 0; i < Case.nSrcW; i++)
+			{
+				const u32 nR = (i * 255u) / (Case.nSrcW > 1u ? Case.nSrcW - 1u : 1u);
+				const u32 nG = (i & 1u) ? 255u : 0u;
+				const u32 nB = ((i * 73u) + 19u) & 0xFFu;
+				Src[i] = (nR << 16) | (nG << 8) | nB;
+			}
+			ResampleRowBox (Src.data (), Case.nSrcW, Ref.data (), Case.nDstW);
+			ResampleRowFast (Src.data (), Case.nSrcW, Fast.data (), Case.nDstW);
+
+			unsigned nMaxDiff = 0;
+			for (unsigned i = 0; i < Case.nDstW; i++)
+			{
+				for (unsigned shift = 0; shift <= 16; shift += 8)
+				{
+					const int a = static_cast<int> ((Ref[i] >> shift) & 0xFFu);
+					const int b = static_cast<int> ((Fast[i] >> shift) & 0xFFu);
+					const unsigned d = static_cast<unsigned> (a > b ? a - b : b - a);
+					if (d > nMaxDiff) nMaxDiff = d;
+				}
+			}
+			std::snprintf (Msg, sizeof Msg,
+				       "%u -> %u coincide con ResampleRowBox (max diff %u <= 1 LSB)",
+				       Case.nSrcW, Case.nDstW, nMaxDiff);
+			Check (nMaxDiff <= 1u, Msg);
+		}
+
+		// MixRow SWAR must be bit-for-bit identical to scalar per-channel blend.
+		const u32 TestA[6] = { 0x00000000u, 0x00FFFFFFu, 0x00FF00FFu,
+				       0x0001FF01u, 0x00FE01FEu, 0x00123456u };
+		const u32 TestB[6] = { 0x00FFFFFFu, 0x00000000u, 0x0000FF00u,
+				       0x00FE00FEu, 0x0001FE01u, 0x00ABCDEFu };
+		u32 Out[6];
+		bool bMixExact = true;
+		for (unsigned w = 0; w <= 256u; w++)
+		{
+			MixRow (TestA, TestB, Out, 6u, w);
+			const unsigned inv = 256u - w;
+			for (unsigned i = 0; i < 6u; i++)
+			{
+				const u32 r = (((TestA[i] >> 16) & 0xFFu) * inv + ((TestB[i] >> 16) & 0xFFu) * w) >> 8;
+				const u32 g = (((TestA[i] >> 8) & 0xFFu) * inv + ((TestB[i] >> 8) & 0xFFu) * w) >> 8;
+				const u32 b = ((TestA[i] & 0xFFu) * inv + (TestB[i] & 0xFFu) * w) >> 8;
+				const u32 nRef = (r << 16) | (g << 8) | b;
+				if (Out[i] != nRef) bMixExact = false;
+			}
+		}
+		Check (bMixExact, "MixRow SWAR es bit a bit identico al mezclado escalar en 0..256");
+	}
+
+	BareVideoDeinit ();
 
 	std::printf ("\n%s (%u fallos)\n", s_nFails == 0 ? "TODO BIEN" : "HAY FALLOS", s_nFails);
 

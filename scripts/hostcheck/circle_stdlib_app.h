@@ -71,3 +71,55 @@ public:
 	CStdlibAppStdio (const char *pName) : CStdlibApp (pName), mScreen (0, 0) {}
 	CScreenDevice mScreen;
 };
+
+// Minimal network stand-ins for Phase 1 dynamic network bring-up in kernel.cpp.
+enum TNetDeviceType { NetDeviceTypeEthernet = 0, NetDeviceTypeWLAN = 1, NetDeviceTypeAny = 2 };
+#define DEFAULT_HOSTNAME "raspberrypi"
+
+class CIPAddress {
+public:
+	void CopyTo (u8 *pBuffer) const { if (pBuffer != nullptr) { pBuffer[0] = pBuffer[1] = pBuffer[2] = pBuffer[3] = 0; } }
+};
+
+class CNetConfig {
+public:
+	const CIPAddress *GetIPAddress (void) const { return &m_IP; }
+private:
+	CIPAddress m_IP;
+};
+
+class CNetDeviceLayer {
+public:
+	boolean IsRunning (void) const { return FALSE; }
+};
+
+class CNetSubSystem {
+public:
+	CNetSubSystem (const u8 *pIP = 0, const u8 *pMask = 0, const u8 *pGW = 0,
+		       const u8 *pDNS = 0, const char *pHost = DEFAULT_HOSTNAME,
+		       TNetDeviceType DeviceType = NetDeviceTypeEthernet)
+	{
+		(void) pIP; (void) pMask; (void) pGW; (void) pDNS; (void) pHost; (void) DeviceType;
+	}
+	boolean Initialize (boolean bWaitForActivate = TRUE) { (void) bWaitForActivate; return TRUE; }
+	boolean IsRunning (void) const { return FALSE; }
+	CNetConfig *GetConfig (void) { return &m_Config; }
+	CNetDeviceLayer *GetNetDeviceLayer (void) { return &m_DevLayer; }
+private:
+	CNetConfig m_Config;
+	CNetDeviceLayer m_DevLayer;
+};
+
+class CBcm4343Device {
+public:
+	explicit CBcm4343Device (const char *pFirmwarePath) { (void) pFirmwarePath; }
+	boolean Initialize (void) { return TRUE; }
+};
+
+class CWPASupplicant {
+public:
+	explicit CWPASupplicant (const char *pConfigFile) { (void) pConfigFile; }
+	boolean Initialize (void) { return TRUE; }
+};
+
+static inline void CGlueNetworkInit (CNetSubSystem &rNet) { (void) rNet; }

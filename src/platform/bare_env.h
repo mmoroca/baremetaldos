@@ -157,6 +157,10 @@ void    BareVideoStatusEnable (void);
 u64     BareVideoFramesPresented (void);
 u64     BareVideoMicrosSinceLastFrame (void);
 
+/// \brief Average video presentation cost (CPU scale vs SetArea DMA blit) in
+///\t   microseconds since the last call, then reset the accumulators.
+void    BareVideoTimingTake (unsigned *pScaleMicros, unsigned *pBlitMicros);
+
 /// \brief Frames that were not identical to the one before them.
 ///
 /// The companion of BareVideoFramesPresented(), and the difference between
@@ -234,11 +238,6 @@ void    BareVideoSetRefreshHz (double fHz);
 ///\t   Only the core knows what the VGA is doing; when it says nothing the
 ///\t   video layer falls back to 4:3.
 void    BareVideoSetSourceAspect (unsigned nAspectX, unsigned nAspectY);
-
-/// \brief Rebuild the visible parts of the frame from the last source frame.
-///\t   Used when a status line is erased over a picture the emulator is no
-///\t   longer drawing: the pixels underneath have to come from somewhere.
-void    BareVideoRepaint (void);
 
 /// \brief Presents with a null buffer: the core says "nothing changed".
 u64     BareVideoDuplicatePresents (void);
@@ -477,6 +476,11 @@ unsigned BareThreadEmulatorYields (void);
 ///\t   time the scheduler gives it the CPU.
 boolean BareThreadEmulatorDriving (void);
 
+/// \brief Cooperative yields from the main task while holding the emulator task
+///        at its frame boundary, so Circle's background tasks (wifireader,
+///        CNetTask, wpa_supplicant) can progress without running DOSBox early.
+void BareThreadYieldOthers (unsigned nRounds, unsigned nMaxMicros);
+
 // --- the dynamic recompiler (bare_dynarec.cpp) --------------------------
 //
 // One job: make the code cache executable.  Circle maps everything above the
@@ -603,5 +607,24 @@ extern "C" u32 BareJoypadBits (void);
 /// \param nId    RETRO_DEVICE_ID_ANALOG_X or _Y
 extern "C" s16 BareJoypadAxis (unsigned nIndex, unsigned nId);
 
+
+/// \brief Start mirroring Circle's logger into a file on the SD card.
+///        Failure to open the file is non-fatal (logging stays on screen/serial).
+void BareLogOpen (const char *pPath);
+
+/// \brief Stop forwarding CLogger lines to Circle's hidden tty1 console once
+///        BareVideoInit() owns the display (saves a 3.6 MB framebuffer scroll
+///        memcpy per log line; serial logdev=ttyS1 and SD:/dosbox.log stay on).
+void BareLogDetachConsole (void);
+
+/// \brief Periodic deferred flush, called from CKernel::Run() between frames.
+///        Only this function (plus BareLogFlush/Close) ever touches FatFs/SD.
+void BareLogTick (void);
+
+/// \brief Flush any buffered log lines to the card immediately (safe points only).
+void BareLogFlush (void);
+
+/// \brief Detach the file tee from CLogger, flush and close the log file.
+void BareLogClose (void);
 
 #endif

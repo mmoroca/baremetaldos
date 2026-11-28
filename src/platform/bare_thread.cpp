@@ -168,6 +168,7 @@ boolean s_bExiting = FALSE;
 // So: no acknowledgements at all.  Whoever has the CPU uses a counter to see
 // that the other side got somewhere, then takes it back.
 boolean s_bHandedOver = FALSE;      // frontend is part way through a Yield
+boolean s_bHoldEmulator = FALSE;    // frontend is yielding to background tasks (net/WLAN)
 boolean s_bEmulatorDriving = FALSE; // emulator is between report and the
 				    // next time it gets the CPU (see below)
 
@@ -343,6 +344,17 @@ auto switchThread (const ThreadSwitchReason reason) -> ThreadSwitchReason
 
 	if (CScheduler::Get ()->GetCurrentTask () == s_pMainTask)
 	{
+		// If the emulator finished a slow frame (e.g. a >50 ms disk read) while
+		// the frontend was outside switchThread(), deliver that pending report
+		// directly instead of waking the emulator for a second frame first.
+		if (s_bLastReasonValid)
+		{
+			const ThreadSwitchReason reason_reported = s_LastReason;
+			s_bLastReasonValid = FALSE;
+			s_LastReason = ThreadSwitchReason::None;
+			return reason_reported;
+		}
+
 		// ------------------------------------------------------------------
 		// The frontend is asking.  Give the CPU to the emulator task and get
 		// it back.  See the comment on s_bHandedOver for why there is no
@@ -573,9 +585,20 @@ auto switchThread (const ThreadSwitchReason reason) -> ThreadSwitchReason
 	// keeps emulating behind a picture nobody updates.  Making this conditional
 	// on "the frontend is waiting" was tempting and wrong - the frontend may be
 	// between calls, and then it never gets scheduled again.
+	// .96: keep the emulator task parked until the frontend explicitly asks
+	// for the next frame (s_bHandedOver == TRUE).  Previously this loop only
+	// checked s_bHoldEmulator, so BareInputPoll()'s CScheduler::Yield() at the
+	// start of every retro_run() woke the emulator for an unrequested extra
+	// frame (capped by SimpleusDelay at 14.3 ms), doubling the emulated frame
+	// rate per retro_run() and accelerating light games like Monkey Island
+	// unless cycles were cranked to force 35/70 fps.
 	++s_nEmulatorYields;
 	s_bEmulatorDriving = TRUE;
-	CScheduler::Get ()->Yield ();
+	do
+	{
+		CScheduler::Get ()->Yield ();
+	}
+	while ((!s_bHandedOver || s_bHoldEmulator) && !s_bExiting);
 
 	// NO tope here (see the .57 note below), but a count, so the frontend can
 	// tell "DOSBox is drawing faster than the display" from "DOSBox is
@@ -591,6 +614,26 @@ auto switchThread (const ThreadSwitchReason reason) -> ThreadSwitchReason
 /// \brief The frame budget to hold emulator-driven frames to.  Fed from the
 ///\t   core's announced rate (by way of bare_video.cpp), so that a 70 Hz mode
 ///\t   is metered at 14.3 ms and not at 16.6.
+extern "C" void BareThreadYieldOthers (unsigned nRounds, unsigned nMaxMicros)
+{
+	if (nRounds == 0 || !CScheduler::IsActive () || s_bExiting)
+	{
+		return;
+	}
+
+	s_bHoldEmulator = TRUE;
+	const u64 nStart = BareMicros ();
+	for (unsigned i = 0; i < nRounds; i++)
+	{
+		CScheduler::Get ()->Yield ();
+		if (nMaxMicros != 0 && BareMicros () - nStart >= nMaxMicros)
+		{
+			break;
+		}
+	}
+	s_bHoldEmulator = FALSE;
+}
+
 extern "C" void BareThreadSetFrameBudget (unsigned nMicros)
 {
 	if (nMicros >= 5000 && nMicros <= 100000)

@@ -35,6 +35,7 @@
 #include <circle/bcmframebuffer.h>
 #include <circle/chargenerator.h>
 #include <circle/logger.h>
+#include <circle/memory.h>
 #include <circle/synchronize.h>
 #include <circle/util.h>
 
@@ -69,6 +70,99 @@ unsigned s_nPresentedSinceStart = 0;
 u32 *s_pRowBuffer = nullptr;
 u32 *s_pRowBuffer2 = nullptr;		// second row, for vertical interpolation
 unsigned s_nRowBufferPixels = 0;
+
+// Precomputed horizontal box-filter tables, rebuilt only when (nSrcW, nDstW)
+// changes.  Recomputing fixed-point spans and 48-bit reciprocals inside
+// ResampleRowBox() for every source row of every frame cost ~4.7 ms/frame in
+// 320x200 (Doom) and ~9.1 ms/frame in 640x400 (DOS text) on a Pi 400 at
+// 640x480.  For all practical DOS aspect scales (any upscale -> <= 2 taps;
+// downscales up to 2x -> <= 3 taps), the indices and 8-bit weights (sum 256)
+// are constant across all rows and fit in L1 D-cache (~2-5 KB).  Extreme
+// downscales (> 2x) fall back to ResampleRowBox().
+enum EHorizMode
+{
+	HorizBox = 0,
+	HorizIdentity,
+	Horiz2Tap,
+	Horiz3Tap
+};
+
+struct THoriz2Tap
+{
+	u16 nIdx0;
+	u8  nDelta;	// 0 (single tap) or 1 (blend with nIdx0 + 1, always in bounds)
+	u8  nW1;	// 0..255; weight of nIdx0 is 256 - nW1
+};
+
+struct THoriz3Tap
+{
+	u16 nIdx0;
+	u8  nD1;	// 0 or 1, always in bounds
+	u8  nD2;	// 0, 1, or 2, always in bounds
+	u16 nW0;	// 0..256
+	u8  nW1;	// 0..255
+	u8  nW2;	// 0..255; nW0 + nW1 + nW2 == 256 always
+};
+
+EHorizMode s_eHorizMode = HorizBox;
+unsigned s_nHorizSrcW = 0;
+unsigned s_nHorizDstW = 0;
+THoriz2Tap *s_pHoriz2 = nullptr;
+THoriz3Tap *s_pHoriz3 = nullptr;
+unsigned s_nHoriz2Cap = 0;
+unsigned s_nHoriz3Cap = 0;
+
+// Two cached staging buffers in HEAP_LOW (< 1 GB, 64-byte aligned) for
+// asynchronous double-buffered CBcmFrameBuffer::SetArea() blits.
+// Circle maps VideoCore's HDMI framebuffer above m_nMemSize as ATTRINDX_DEVICE
+// (Device-nGnRE: non-gathering, no write-combining), so composing into cached
+// Normal RAM and blitting with SetArea() (2D DMA on Pi 3/4, memcpy on Pi 5)
+// avoids per-pixel device writes.  Double buffering lets the ~3.35 ms 2D DMA
+// overlap with DOSBox emulation and scaling of the next frame.  If HEAP_LOW
+// only fits one buffer above LowHeapGuardBytes (Pi 3 headroom), we keep 1
+// buffer and wait for its completion callback before returning.
+void *s_pScaledRaw[2] = { nullptr, nullptr };
+u32 *s_pScaledBuf[2] = { nullptr, nullptr };
+unsigned s_nScaledBufCount = 0;		// 0 (direct FB), 1 (sync), or 2 (async)
+unsigned s_nScaledPixels = 0;
+unsigned s_nWriteBuf = 0;
+boolean s_bScaledAllocFailed = FALSE;
+volatile u32 s_nDMABusy = 0;
+
+static void OnDMAComplete (void *)
+{
+	__atomic_store_n (&s_nDMABusy, 0u, __ATOMIC_RELEASE);
+}
+
+static void WaitForDMA (void)
+{
+	while (__atomic_load_n (&s_nDMABusy, __ATOMIC_ACQUIRE) != 0u)
+	{
+		// Spin until the previous frame's DMA IRQ clears s_nDMABusy.
+	}
+}
+
+static void FreeScaledBuffers (void)
+{
+	WaitForDMA ();
+	for (unsigned i = 0; i < 2u; i++)
+	{
+		if (s_pScaledRaw[i] != nullptr)
+		{
+			CMemorySystem::HeapFree (s_pScaledRaw[i]);
+			s_pScaledRaw[i] = nullptr;
+			s_pScaledBuf[i] = nullptr;
+		}
+	}
+	s_nScaledBufCount = 0;
+	s_nScaledPixels = 0;
+	s_nWriteBuf = 0;
+}
+
+// Per-window presentation timing (microseconds): CPU scaling vs SetArea blit.
+u64 s_nScaleMicros = 0;
+u64 s_nBlitMicros = 0;
+unsigned s_nTimedPresents = 0;
 
 CCharGenerator s_Font;
 
@@ -163,8 +257,9 @@ struct TLineSlot
 	// The text as it was last given.  Kept here, not in the caller, because
 	// the present path repaints the slots once per frame: the panel is one
 	// line that changes every second, but the *repaint* has to happen every
-	// frame or a game that redraws its screen would wipe it.
-	char Text[128];
+	// frame or a game that redraws its screen would wipe it.  256 bytes fits
+	// the full panel line including the trailing network/IP status field.
+	char Text[256];
 };
 
 constexpr unsigned MaxSlots = 2;
@@ -206,11 +301,6 @@ unsigned s_nCoreRefreshMHz = 0;		// what the rest of the port paces against
 unsigned s_nCoreAspectX = 0;
 unsigned s_nCoreAspectY = 0;
 boolean s_bAspectFromCore = FALSE;
-
-u32 *s_pMirror = nullptr;
-unsigned s_nMirrorPixels = 0;		// allocated
-unsigned s_nMirrorWidth = 0;		// valid
-unsigned s_nMirrorHeight = 0;
 
 
 u32 *FrameBufferWords (void)
@@ -568,18 +658,42 @@ void DrawText (u32 *pDst, unsigned nPitch, unsigned nX, unsigned nY,
 
 /// \brief Linear mix of two ARGB pixels, weight 0..256 on the second.
 ///
-/// Vertical interpolation only, and only two rows: that is all a box filter
-/// needs vertically when the step is between one and two rows, and it keeps the
-/// inner loop to three multiply-adds per pixel.
+/// Packed RB (0x00FF00FF) + G (0x0000FF00) arithmetic: since nInv + nWeight ==
+/// 256, each channel sum is at most 255 * 256 = 0xFF00, so B never carries
+/// into R and R never overflows 32 bits.  Bit-for-bit identical to the three
+/// scalar channel blends with two multiplies instead of six.
 static inline u32 MixPixel (u32 nA, u32 nB, unsigned nWeight)
 {
-	const unsigned nInv = 256 - nWeight;
+	const u32 nW = static_cast<u32> (nWeight);
+	const u32 nInv = 256u - nW;
 
-	const unsigned nR = (((nA >> 16) & 0xFF) * nInv + ((nB >> 16) & 0xFF) * nWeight) >> 8;
-	const unsigned nG = (((nA >> 8) & 0xFF) * nInv + ((nB >> 8) & 0xFF) * nWeight) >> 8;
-	const unsigned nB_ = ((nA & 0xFF) * nInv + (nB & 0xFF) * nWeight) >> 8;
+	const u32 nRB = (((nA & 0x00FF00FFu) * nInv + (nB & 0x00FF00FFu) * nW) >> 8)
+			& 0x00FF00FFu;
+	const u32 nG  = (((nA & 0x0000FF00u) * nInv + (nB & 0x0000FF00u) * nW) >> 8)
+			& 0x0000FF00u;
 
-	return (nR << 16) | (nG << 8) | nB_;
+	return nRB | nG;
+}
+
+/// \brief Mix two resampled rows vertically into pDst (restrict-qualified).
+static void MixRow (const u32 * __restrict pA, const u32 * __restrict pB,
+		    u32 * __restrict pDst, unsigned nCount, unsigned nWeight)
+{
+	const u32 nW = static_cast<u32> (nWeight);
+	const u32 nInv = 256u - nW;
+
+	for (unsigned nX = 0; nX < nCount; nX++)
+	{
+		const u32 nPixA = pA[nX];
+		const u32 nPixB = pB[nX];
+
+		const u32 nRB = (((nPixA & 0x00FF00FFu) * nInv
+				+ (nPixB & 0x00FF00FFu) * nW) >> 8) & 0x00FF00FFu;
+		const u32 nG  = (((nPixA & 0x0000FF00u) * nInv
+				+ (nPixB & 0x0000FF00u) * nW) >> 8) & 0x0000FF00u;
+
+		pDst[nX] = nRB | nG;
+	}
 }
 
 /// \brief Resample one source row horizontally with a box filter.
@@ -692,6 +806,288 @@ static void ResampleRowBox (const u32 *pSrcRow, unsigned nSrcW,
 		pDstRow[nX] = (nR8 << 16) | (nG8 << 8) | nB8;
 
 		nPos = nEnd;
+	}
+}
+
+/// \brief Precompute horizontal tap indices and 8-bit weights (sum 256).
+static void EnsureHorizTable (unsigned nSrcW, unsigned nDstW)
+{
+	if (nSrcW == s_nHorizSrcW && nDstW == s_nHorizDstW)
+	{
+		return;
+	}
+
+	s_nHorizSrcW = nSrcW;
+	s_nHorizDstW = nDstW;
+	s_eHorizMode = HorizBox;
+
+	if (nSrcW == 0 || nDstW == 0 || nSrcW > 65535u)
+	{
+		return;
+	}
+
+	if (nSrcW == nDstW)
+	{
+		s_eHorizMode = HorizIdentity;
+		return;
+	}
+
+	constexpr unsigned FracBits = 16;
+	constexpr unsigned FracOne = 1u << FracBits;
+	const unsigned nStep = (nSrcW << FracBits) / nDstW;
+
+	if (nStep <= FracOne)
+	{
+		// Upscale (nSrcW < nDstW): every destination pixel overlaps at most 2
+		// adjacent source pixels.
+		if (nDstW > s_nHoriz2Cap)
+		{
+			delete[] s_pHoriz2;
+			s_pHoriz2 = new THoriz2Tap[nDstW];
+			s_nHoriz2Cap = s_pHoriz2 != nullptr ? nDstW : 0;
+		}
+		if (s_pHoriz2 == nullptr)
+		{
+			return;
+		}
+
+		unsigned nPos = 0;
+		for (unsigned nX = 0; nX < nDstW; nX++)
+		{
+			const unsigned nEnd = nPos + nStep;
+			const unsigned nFirst = nPos >> FracBits;
+			unsigned nLast = (nEnd - 1u) >> FracBits;
+			if (nLast >= nSrcW)
+			{
+				nLast = nSrcW - 1u;
+			}
+
+			unsigned nRaw0 = 0;
+			unsigned nRaw1 = 0;
+			for (unsigned nI = nFirst; nI <= nLast; nI++)
+			{
+				const unsigned nPixStart = nI << FracBits;
+				const unsigned nPixEnd = nPixStart + FracOne;
+				const unsigned nFrom = nPos > nPixStart ? nPos : nPixStart;
+				const unsigned nTo = nEnd < nPixEnd ? nEnd : nPixEnd;
+				if (nTo > nFrom)
+				{
+					if (nI == nFirst)
+					{
+						nRaw0 = nTo - nFrom;
+					}
+					else
+					{
+						nRaw1 = nTo - nFrom;
+					}
+				}
+			}
+
+			const unsigned nSum = nRaw0 + nRaw1;
+			unsigned nW1 = nSum != 0
+				     ? static_cast<unsigned> ((static_cast<u64> (nRaw1) * 256ull
+							      + nSum / 2u) / nSum)
+				     : 0u;
+
+			THoriz2Tap Tap;
+			if (nW1 == 0u || nFirst + 1u >= nSrcW)
+			{
+				Tap.nIdx0 = static_cast<u16> (nFirst);
+				Tap.nDelta = 0u;
+				Tap.nW1 = 0u;
+			}
+			else if (nW1 >= 256u)
+			{
+				Tap.nIdx0 = static_cast<u16> (nFirst + 1u);
+				Tap.nDelta = 0u;
+				Tap.nW1 = 0u;
+			}
+			else
+			{
+				Tap.nIdx0 = static_cast<u16> (nFirst);
+				Tap.nDelta = 1u;
+				Tap.nW1 = static_cast<u8> (nW1);
+			}
+			s_pHoriz2[nX] = Tap;
+			nPos = nEnd;
+		}
+
+		s_eHorizMode = Horiz2Tap;
+		return;
+	}
+
+	if (nStep <= 2u * FracOne)
+	{
+		// Moderate downscale (nDstW < nSrcW <= 2 * nDstW, e.g. 640->584,
+		// 720->584): every destination pixel overlaps at most 3 source pixels.
+		if (nDstW > s_nHoriz3Cap)
+		{
+			delete[] s_pHoriz3;
+			s_pHoriz3 = new THoriz3Tap[nDstW];
+			s_nHoriz3Cap = s_pHoriz3 != nullptr ? nDstW : 0;
+		}
+		if (s_pHoriz3 == nullptr)
+		{
+			return;
+		}
+
+		unsigned nPos = 0;
+		for (unsigned nX = 0; nX < nDstW; nX++)
+		{
+			const unsigned nEnd = nPos + nStep;
+			const unsigned nFirst = nPos >> FracBits;
+			unsigned nLast = (nEnd - 1u) >> FracBits;
+			if (nLast >= nSrcW)
+			{
+				nLast = nSrcW - 1u;
+			}
+
+			unsigned nRaw[3] = { 0u, 0u, 0u };
+			for (unsigned nI = nFirst; nI <= nLast; nI++)
+			{
+				const unsigned nPixStart = nI << FracBits;
+				const unsigned nPixEnd = nPixStart + FracOne;
+				const unsigned nFrom = nPos > nPixStart ? nPos : nPixStart;
+				const unsigned nTo = nEnd < nPixEnd ? nEnd : nPixEnd;
+				if (nTo > nFrom)
+				{
+					const unsigned nSlot = nI - nFirst;
+					if (nSlot < 3u)
+					{
+						nRaw[nSlot] = nTo - nFrom;
+					}
+				}
+			}
+
+			const unsigned nSum = nRaw[0] + nRaw[1] + nRaw[2];
+			unsigned nW1 = nSum != 0
+				     ? static_cast<unsigned> ((static_cast<u64> (nRaw[1]) * 256ull
+							      + nSum / 2u) / nSum)
+				     : 0u;
+			unsigned nW2 = nSum != 0
+				     ? static_cast<unsigned> ((static_cast<u64> (nRaw[2]) * 256ull
+							      + nSum / 2u) / nSum)
+				     : 0u;
+
+			if (nW1 + nW2 > 256u)
+			{
+				if (nW1 >= nW2)
+				{
+					nW1 = 256u - nW2;
+				}
+				else
+				{
+					nW2 = 256u - nW1;
+				}
+			}
+
+			THoriz3Tap Tap;
+			if (nW1 >= 256u && nFirst + 1u < nSrcW)
+			{
+				Tap.nIdx0 = static_cast<u16> (nFirst + 1u);
+				Tap.nD1 = 0u;
+				Tap.nD2 = 0u;
+				Tap.nW0 = 256u;
+				Tap.nW1 = 0u;
+				Tap.nW2 = 0u;
+			}
+			else if (nW2 >= 256u && nFirst + 2u < nSrcW)
+			{
+				Tap.nIdx0 = static_cast<u16> (nFirst + 2u);
+				Tap.nD1 = 0u;
+				Tap.nD2 = 0u;
+				Tap.nW0 = 256u;
+				Tap.nW1 = 0u;
+				Tap.nW2 = 0u;
+			}
+			else
+			{
+				const unsigned nW0 = 256u - nW1 - nW2;
+				Tap.nIdx0 = static_cast<u16> (nFirst);
+				Tap.nD1 = (nFirst + 1u < nSrcW) ? 1u : 0u;
+				Tap.nD2 = (nFirst + 2u < nSrcW) ? 2u : Tap.nD1;
+				Tap.nW0 = static_cast<u16> (nW0);
+				Tap.nW1 = static_cast<u8> (nW1);
+				Tap.nW2 = static_cast<u8> (nW2);
+			}
+			s_pHoriz3[nX] = Tap;
+			nPos = nEnd;
+		}
+
+		s_eHorizMode = Horiz3Tap;
+	}
+}
+
+static void ResampleRow2Tap (const u32 * __restrict pSrcRow,
+			     const THoriz2Tap * __restrict pTable,
+			     u32 * __restrict pDstRow, unsigned nDstW)
+{
+	for (unsigned nX = 0; nX < nDstW; nX++)
+	{
+		const THoriz2Tap Tap = pTable[nX];
+		const u32 nA = pSrcRow[Tap.nIdx0];
+		const u32 nB = pSrcRow[Tap.nIdx0 + Tap.nDelta];
+		const u32 nW1 = Tap.nW1;
+		const u32 nW0 = 256u - nW1;
+
+		const u32 nRB = (((nA & 0x00FF00FFu) * nW0
+				+ (nB & 0x00FF00FFu) * nW1
+				+ 0x00800080u) >> 8) & 0x00FF00FFu;
+		const u32 nG  = (((nA & 0x0000FF00u) * nW0
+				+ (nB & 0x0000FF00u) * nW1
+				+ 0x00008000u) >> 8) & 0x0000FF00u;
+
+		pDstRow[nX] = nRB | nG;
+	}
+}
+
+static void ResampleRow3Tap (const u32 * __restrict pSrcRow,
+			     const THoriz3Tap * __restrict pTable,
+			     u32 * __restrict pDstRow, unsigned nDstW)
+{
+	for (unsigned nX = 0; nX < nDstW; nX++)
+	{
+		const THoriz3Tap Tap = pTable[nX];
+		const u32 nA = pSrcRow[Tap.nIdx0];
+		const u32 nB = pSrcRow[Tap.nIdx0 + Tap.nD1];
+		const u32 nC = pSrcRow[Tap.nIdx0 + Tap.nD2];
+		const u32 nW0 = Tap.nW0;
+		const u32 nW1 = Tap.nW1;
+		const u32 nW2 = Tap.nW2;
+
+		const u32 nRB = (((nA & 0x00FF00FFu) * nW0
+				+ (nB & 0x00FF00FFu) * nW1
+				+ (nC & 0x00FF00FFu) * nW2
+				+ 0x00800080u) >> 8) & 0x00FF00FFu;
+		const u32 nG  = (((nA & 0x0000FF00u) * nW0
+				+ (nB & 0x0000FF00u) * nW1
+				+ (nC & 0x0000FF00u) * nW2
+				+ 0x00008000u) >> 8) & 0x0000FF00u;
+
+		pDstRow[nX] = nRB | nG;
+	}
+}
+
+static inline void ResampleRowFast (const u32 *pSrcRow, unsigned nSrcW,
+				    u32 *pDstRow, unsigned nDstW)
+{
+	switch (s_eHorizMode)
+	{
+	case HorizIdentity:
+		memcpy (pDstRow, pSrcRow, nDstW * sizeof (u32));
+		break;
+
+	case Horiz2Tap:
+		ResampleRow2Tap (pSrcRow, s_pHoriz2, pDstRow, nDstW);
+		break;
+
+	case Horiz3Tap:
+		ResampleRow3Tap (pSrcRow, s_pHoriz3, pDstRow, nDstW);
+		break;
+
+	default:
+		ResampleRowBox (pSrcRow, nSrcW, pDstRow, nDstW);
+		break;
 	}
 }
 
@@ -824,6 +1220,20 @@ void BareVideoDeinit (void)
 	s_pRowBuffer2 = nullptr;
 	s_nRowBufferPixels = 0;
 
+	delete[] s_pHoriz2;
+	s_pHoriz2 = nullptr;
+	s_nHoriz2Cap = 0;
+
+	delete[] s_pHoriz3;
+	s_pHoriz3 = nullptr;
+	s_nHoriz3Cap = 0;
+	s_nHorizSrcW = 0;
+	s_nHorizDstW = 0;
+	s_eHorizMode = HorizBox;
+
+	FreeScaledBuffers ();
+	s_bScaledAllocFailed = FALSE;
+
 	delete s_pFrameBuffer;
 	s_pFrameBuffer = nullptr;
 }
@@ -846,10 +1256,10 @@ static void BareVideoClearOutside (void);
 // definition, by the panel switch.
 static void ClearSlot (unsigned nSlot);
 
-// Copies the source frame into the mirror; FALSE only if the mirror could not
-// be allocated.
-boolean MirrorStore (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
-		     unsigned nPitchBytes);
+// Samples the source frame for the governor's static-screen detector without
+// copying the frame buffer.
+static void UpdateFrameHash (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
+			     unsigned nPitchBytes);
 
 void BareVideoPresent (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
 		       unsigned nPitchBytes)
@@ -909,13 +1319,9 @@ void BareVideoPresent (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
 		return;
 	}
 
-	// Keep the source.  Everything below (and BareVideoRepaint, and the line
-	// slots) works from this copy, so that the picture can be rebuilt without
-	// the core, which is what lets a line erase itself properly.
-	if (!MirrorStore (pPixels, nWidth, nHeight, nPitchBytes))
-	{
-		return;
-	}
+	// Track whether the picture changed (every 64th word, directly from
+	// pPixels with zero copy) so the governor can detect an idle DOS prompt.
+	UpdateFrameHash (pPixels, nWidth, nHeight, nPitchBytes);
 
 	PresentVisible (pPixels, nWidth, nHeight, nPitchBytes);
 
@@ -981,59 +1387,25 @@ void BareVideoPresent (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
 	// its text changes - once a second for the panel - and it stays.
 }
 
-// Keep the source frame.  Returns FALSE only when there is nowhere to keep it,
-// which is a malloc failure and therefore a real problem; the caller then skips
-// the frame instead of drawing from a stale buffer.
-boolean MirrorStore (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
-		     unsigned nPitchBytes)
+// --- .65g / .95: did this frame say anything? ------------------------------
+// Every 64th word, FNV-ish, read directly from DOSBox's source buffer.
+// At 320x200 that is 1000 words and at 640x400 it is 4000 words - a few
+// microseconds, with zero heap mirror and zero per-frame memcpy.  (.95 removed
+// the old s_pMirror copy after verifying BareVideoRepaint() had zero callers
+// and BareVideoScreenshot() reads the hardware framebuffer directly.)
+static void UpdateFrameHash (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
+			     unsigned nPitchBytes)
 {
-	const unsigned nNeeded = nWidth * nHeight;
-	if (nNeeded > s_nMirrorPixels)
-	{
-		// Grow only, never shrink: a game that switches from 640x480 to
-		// 320x200 and back should not allocate twice per mode change.
-		delete[] s_pMirror;
-		s_pMirror = new u32[nNeeded];
-		s_nMirrorPixels = s_pMirror != nullptr ? nNeeded : 0;
-
-		if (s_pMirror == nullptr)
-		{
-			CLogger::Get ()->Write (FromVideo, LogError,
-				"cannot keep a %ux%u source frame (%u KB)",
-				nWidth, nHeight, nNeeded * (unsigned) sizeof (u32) / 1024);
-			s_nMirrorWidth = 0;
-			s_nMirrorHeight = 0;
-			return FALSE;
-		}
-	}
-
 	const unsigned nSrcPitch = nPitchBytes / 4;
+	u64 nHash = 1469598103934665603ULL;
 	for (unsigned nY = 0; nY < nHeight; nY++)
 	{
-		memcpy (s_pMirror + nY * nWidth, pPixels + nY * nSrcPitch,
-			nWidth * sizeof (u32));
-	}
-
-	s_nMirrorWidth = nWidth;
-	s_nMirrorHeight = nHeight;
-
-	// --- .65g: did this frame say anything? --------------------------------
-	// Every 64th word, FNV-ish, over the same bytes that were just copied.
-	// At 640x400 that is 4000 reads out of 256000 - nothing next to the copy
-	// it rides on, and precise enough for one question: is this the same
-	// picture as last time?  A prompt that is simply sitting there produces
-	// an identical buffer 70 times a second; a game in motion changes it every
-	// time; a scrolling text screen changes it when it scrolls.
-	//
-	// The alternative - comparing the whole buffer - would cost a memcmp over
-	// 400 KB per frame to answer a question a hash of every 64th word answers
-	// for the purposes of a governor that is making a decision per *second*.
-	u64 nHash = 1469598103934665603ULL;
-	const u32 *pFlat = s_pMirror;
-	const unsigned nWords = nWidth * nHeight;
-	for (unsigned nI = 0; nI < nWords; nI += 64)
-	{
-		nHash = (nHash ^ pFlat[nI]) * 1099511628211ULL;
+		const u32 *pRow = pPixels + nY * nSrcPitch;
+		unsigned nX = (64u - ((nY * nWidth) & 63u)) & 63u;
+		for (; nX < nWidth; nX += 64)
+		{
+			nHash = (nHash ^ pRow[nX]) * 1099511628211ULL;
+		}
 	}
 	nHash ^= (static_cast<u64> (nWidth) << 32) | nHeight;
 
@@ -1043,7 +1415,89 @@ boolean MirrorStore (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
 		s_nLastFrameHash = nHash;
 		s_bLastFrameHashValid = TRUE;
 	}
+}
 
+// Grow-only cached DMA staging buffers in HEAP_LOW (< 1 GB, 64-byte aligned).
+// Requests two buffers for asynchronous double buffering when HEAP_LOW has
+// enough headroom above LowHeapGuardBytes (4 MB, critical on Pi 3); drops to
+// one synchronous buffer if tight, or direct FB writes if below the guard.
+static boolean EnsureScaledBuffers (unsigned nPixels)
+{
+	if (nPixels == 0)
+	{
+		return FALSE;
+	}
+
+	if (s_nScaledBufCount > 0u && nPixels <= s_nScaledPixels)
+	{
+		return TRUE;
+	}
+
+	if (s_bScaledAllocFailed)
+	{
+		return FALSE;
+	}
+
+	FreeScaledBuffers ();
+
+	constexpr size_t CacheLine = 64u;
+	constexpr size_t LowHeapGuardBytes = 4u * 1024u * 1024u;
+	const size_t nBytes = static_cast<size_t> (nPixels) * sizeof (u32);
+	const size_t nAlignedBytes = (nBytes + CacheLine - 1u) & ~(CacheLine - 1u);
+	const size_t nAllocBytes = nAlignedBytes + 2u * CacheLine;
+
+	CMemorySystem *pMem = CMemorySystem::Get ();
+	const size_t nFree = pMem != nullptr ? pMem->GetHeapFreeSpace (HEAP_LOW) : 0u;
+	unsigned nWant = 0u;
+	if (nFree >= 2u * nAllocBytes + LowHeapGuardBytes)
+	{
+		nWant = 2u;
+	}
+	else if (nFree >= nAllocBytes + LowHeapGuardBytes)
+	{
+		nWant = 1u;
+	}
+	else
+	{
+		s_bScaledAllocFailed = TRUE;
+		CLogger::Get ()->Write (FromVideo, LogWarning,
+			"DMA staging buffer (%u KB) skipped: low HEAP_LOW headroom",
+			static_cast<unsigned> (nAllocBytes / 1024u));
+		return FALSE;
+	}
+
+	for (unsigned i = 0; i < nWant; i++)
+	{
+		void *pRaw = CMemorySystem::HeapAllocate (nAllocBytes, HEAP_LOW);
+		if (pRaw == nullptr)
+		{
+			break;
+		}
+		const uintptr nRawAddr = reinterpret_cast<uintptr> (pRaw);
+		const uintptr nAlignedAddr = (nRawAddr + CacheLine - 1u) & ~(CacheLine - 1u);
+		s_pScaledRaw[i] = pRaw;
+		s_pScaledBuf[i] = reinterpret_cast<u32 *> (nAlignedAddr);
+		s_nScaledBufCount++;
+	}
+
+	if (s_nScaledBufCount == 0u)
+	{
+		s_bScaledAllocFailed = TRUE;
+		CLogger::Get ()->Write (FromVideo, LogWarning,
+			"DMA staging buffer (%u KB) allocation failed",
+			static_cast<unsigned> (nAllocBytes / 1024u));
+		return FALSE;
+	}
+
+	s_nScaledPixels = nPixels;
+	s_nWriteBuf = 0u;
+
+	CLogger::Get ()->Write (FromVideo, LogNotice,
+		"DMA staging buffers %ux%u KB in HEAP_LOW (%ux%u, %s)",
+		s_nScaledBufCount,
+		static_cast<unsigned> (nAllocBytes / 1024u),
+		s_nDstWidth, s_nDstHeight,
+		s_nScaledBufCount >= 2u ? "async" : "sync");
 	return TRUE;
 }
 
@@ -1055,8 +1509,15 @@ static void PresentVisible (const u32 *pPixels, unsigned nWidth, unsigned nHeigh
 {
 	ComputeDestination (nWidth, nHeight);
 
+	const u64 nScaleStart = BareMicros ();
+
+	const boolean bUseDMA = EnsureScaledBuffers (s_nDstWidth * s_nDstHeight);
+	u32 *pDstBuf = bUseDMA ? s_pScaledBuf[s_nWriteBuf] : nullptr;
 	const u32 nDstPitch = s_pFrameBuffer->GetPitch () / 4;
-	u32 *pDst = FrameBufferWords ();
+	u32 *pOutBase = bUseDMA
+		      ? pDstBuf
+		      : (FrameBufferWords () + s_nDstY * nDstPitch + s_nDstX);
+	const u32 nOutPitch = bUseDMA ? s_nDstWidth : nDstPitch;
 
 	const unsigned nSrcPitch = nPitchBytes / 4;
 
@@ -1065,22 +1526,17 @@ static void PresentVisible (const u32 *pPixels, unsigned nWidth, unsigned nHeigh
 		// 1:1, straight rows with centring.
 		for (unsigned nY = 0; nY < nHeight; nY++)
 		{
-			memcpy (pDst + (s_nDstY + nY) * nDstPitch + s_nDstX,
+			memcpy (pOutBase + nY * nOutPitch,
 				pPixels + nY * nSrcPitch,
 				nWidth * sizeof (u32));
 		}
 	}
 	else if (s_pRowBuffer != nullptr)
 	{
-		// Fractional scale: box filter, both axes (see ResampleRowBox).
-		//
-		// Two source rows are resampled and mixed vertically, and both results
-		// are kept because a fractional vertical scale needs the same two rows
-		// for several destination rows in a row.  The mapping dst->src is the
-		// same one the integer path uses (nY * nHeight / s_nDstHeight), so the
-		// picture lands in exactly the same place; what changes is that the
-		// *fractional* part of the position is used instead of being thrown
-		// away.
+		// Fractional scale: box filter, both axes (precomputed horizontal
+		// table via EnsureHorizTable(), vertical two-row blend via MixRow()).
+		EnsureHorizTable (nWidth, s_nDstWidth);
+
 		if (s_pRowBuffer2 == nullptr || s_nRowBufferPixels < s_nDstWidth)
 		{
 			// No second buffer (allocation failed): replicate rows and keep
@@ -1088,17 +1544,19 @@ static void PresentVisible (const u32 *pPixels, unsigned nWidth, unsigned nHeigh
 			for (unsigned nY = 0; nY < s_nDstHeight; nY++)
 			{
 				const unsigned nSrcY = nY * nHeight / s_nDstHeight;
-				ResampleRowBox (pPixels + nSrcY * nSrcPitch, nWidth,
-						s_pRowBuffer, s_nDstWidth);
+				ResampleRowFast (pPixels + nSrcY * nSrcPitch, nWidth,
+						 s_pRowBuffer, s_nDstWidth);
 
-				memcpy (pDst + (s_nDstY + nY) * nDstPitch + s_nDstX,
+				memcpy (pOutBase + nY * nOutPitch,
 					s_pRowBuffer, s_nDstWidth * sizeof (u32));
 			}
 		}
 		else
 		{
-			unsigned nRowA = ~0u;		// source row currently in s_pRowBuffer
-			unsigned nRowB = ~0u;		// ... and in s_pRowBuffer2
+			u32 *pRowA = s_pRowBuffer;
+			u32 *pRowB = s_pRowBuffer2;
+			unsigned nRowA = ~0u;		// source row currently in pRowA
+			unsigned nRowB = ~0u;		// ... and in pRowB
 
 			// Vertical step in fixed point, same 16 bits as the row filter.
 			const unsigned nVStep = (nHeight << 16) / s_nDstHeight;
@@ -1118,31 +1576,41 @@ static void PresentVisible (const u32 *pPixels, unsigned nWidth, unsigned nHeigh
 
 				if (nRowA != nY0)
 				{
-					ResampleRowBox (pPixels + nY0 * nSrcPitch, nWidth,
-							s_pRowBuffer, s_nDstWidth);
-					nRowA = nY0;
+					if (nRowB == nY0)
+					{
+						// Previous row B is now row A: swap pointers
+						// instead of resampling every source row twice.
+						u32 *pTmp = pRowA;
+						pRowA = pRowB;
+						pRowB = pTmp;
+						const unsigned nTmp = nRowA;
+						nRowA = nRowB;
+						nRowB = nTmp;
+					}
+					else
+					{
+						ResampleRowFast (pPixels + nY0 * nSrcPitch, nWidth,
+								 pRowA, s_nDstWidth);
+						nRowA = nY0;
+					}
 				}
 
 				if (nMix == 0 || nY1 == nY0)
 				{
-					memcpy (pDst + (s_nDstY + nY) * nDstPitch + s_nDstX,
-						s_pRowBuffer, s_nDstWidth * sizeof (u32));
+					memcpy (pOutBase + nY * nOutPitch,
+						pRowA, s_nDstWidth * sizeof (u32));
 					continue;
 				}
 
 				if (nRowB != nY1)
 				{
-					ResampleRowBox (pPixels + nY1 * nSrcPitch, nWidth,
-							s_pRowBuffer2, s_nDstWidth);
+					ResampleRowFast (pPixels + nY1 * nSrcPitch, nWidth,
+							 pRowB, s_nDstWidth);
 					nRowB = nY1;
 				}
 
-				u32 *pOut = pDst + (s_nDstY + nY) * nDstPitch + s_nDstX;
-				for (unsigned nX = 0; nX < s_nDstWidth; nX++)
-				{
-					pOut[nX] = MixPixel (s_pRowBuffer[nX],
-							     s_pRowBuffer2[nX], nMix);
-				}
+				MixRow (pRowA, pRowB, pOutBase + nY * nOutPitch,
+					s_nDstWidth, nMix);
 			}
 		}
 	}
@@ -1154,7 +1622,7 @@ static void PresentVisible (const u32 *pPixels, unsigned nWidth, unsigned nHeigh
 		{
 			const unsigned nSrcY = nY * nHeight / s_nDstHeight;
 			const u32 *pSrcRow = pPixels + nSrcY * nSrcPitch;
-			u32 *pOut = pDst + (s_nDstY + nY) * nDstPitch + s_nDstX;
+			u32 *pOut = pOutBase + nY * nOutPitch;
 
 			for (unsigned nX = 0; nX < s_nDstWidth; nX++)
 			{
@@ -1162,6 +1630,42 @@ static void PresentVisible (const u32 *pPixels, unsigned nWidth, unsigned nHeigh
 			}
 		}
 	}
+
+	const u64 nBlitStart = BareMicros ();
+	if (bUseDMA)
+	{
+		// Wait only if the previous frame's DMA is still in flight.
+		WaitForDMA ();
+
+		const CDisplay::TArea Area = {
+			s_nDstX,
+			s_nDstX + s_nDstWidth - 1u,
+			s_nDstY,
+			s_nDstY + s_nDstHeight - 1u
+		};
+
+		// Always use the completion-routine overload of SetArea(): Circle's
+		// CDMAChannel::Wait() asserts m_pCompletionRoutine == 0, so sync and
+		// async SetArea() calls must never be mixed on one framebuffer.
+		__atomic_store_n (&s_nDMABusy, 1u, __ATOMIC_RELEASE);
+		s_pFrameBuffer->SetArea (Area, pDstBuf, OnDMAComplete, nullptr);
+
+		if (s_nScaledBufCount >= 2u)
+		{
+			s_nWriteBuf ^= 1u;
+		}
+		else
+		{
+			// Single buffer (tight HEAP_LOW): finish before returning so the
+			// next frame cannot overwrite the buffer while DMA reads it.
+			WaitForDMA ();
+		}
+	}
+	const u64 nEnd = BareMicros ();
+
+	s_nScaleMicros += (nBlitStart - nScaleStart);
+	s_nBlitMicros += (nEnd - nBlitStart);
+	s_nTimedPresents++;
 }
 
 void BareVideoSetRefreshHz (double fHz)
@@ -1239,47 +1743,6 @@ void BareVideoSetSourceAspect (unsigned nAspectX, unsigned nAspectY)
 	// changed, and here the geometry is exactly the same.
 	s_nSrcWidth = 0;
 	s_nSrcHeight = 0;
-}
-
-void BareVideoRepaint (void)
-{
-	// The present path only recomputes what is visible; see the mirror above.
-	// This is what makes a skipped present still erase a line, and what makes
-	// a line change not leave the old one behind: the source frame is still
-	// here, so the rectangle under the line can be rebuilt without waiting for
-	// the emulator to draw anything.
-	if (s_pMirror == nullptr || s_nMirrorWidth == 0 || s_nMirrorHeight == 0)
-	{
-		return;
-	}
-
-	if (s_pFrameBuffer == nullptr)
-	{
-		return;
-	}
-
-	// Reuse the normal present path: it is the one place that knows about the
-	// scale, the centring and the row buffer.  Passing the mirror as the
-	// source costs one extra copy of the visible rectangle and saves having a
-	// second implementation of the scaler that could disagree with the first.
-	const unsigned nPitchBytes = s_nMirrorWidth * static_cast<unsigned> (sizeof (u32));
-
-	// The picture only.  The slots live in the reserved strip below it and
-	// were not covered by anything this repaint is undoing (see the note in
-	// BareVideoPresent), so redrawing them here would be work with no effect.
-	PresentVisible (s_pMirror, s_nMirrorWidth, s_nMirrorHeight, nPitchBytes);
-
-	// And the line slots, after the picture and not before: DrawSlot() paints
-	// in the reserved strip, and anything drawn before PresentVisible() is a
-	// black rectangle by the time the frame is on screen.  BareVideoPresent()
-	// deliberately does not repaint them (they only change once a second), so
-	// this is the path that puts them back when something else has scribbled
-	// over the strip - the wipe at the start of a mode, and the log lines that
-	// the fuzzing probe below writes there.
-	for (unsigned nSlot = 0; nSlot < MaxSlots; nSlot++)
-	{
-		DrawSlot (nSlot);
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1580,6 +2043,8 @@ void BareVideoFill (u32 nColor)
 	{
 		return;
 	}
+
+	WaitForDMA ();
 
 	// The *whole* buffer, virtual size included: both pages.
 	//
@@ -2054,6 +2519,30 @@ u64 BareVideoFramesPresented (void)
 	// DOS prompt (a text screen that is not changing presents nothing, and a
 	// prompt is where the clock governor wants to be at 600 MHz).
 	return s_nFramesPresented;
+}
+
+void BareVideoTimingTake (unsigned *pScaleMicros, unsigned *pBlitMicros)
+{
+	unsigned nScale = 0;
+	unsigned nBlit = 0;
+	if (s_nTimedPresents != 0)
+	{
+		nScale = static_cast<unsigned> (s_nScaleMicros / s_nTimedPresents);
+		nBlit = static_cast<unsigned> (s_nBlitMicros / s_nTimedPresents);
+	}
+
+	s_nScaleMicros = 0;
+	s_nBlitMicros = 0;
+	s_nTimedPresents = 0;
+
+	if (pScaleMicros != nullptr)
+	{
+		*pScaleMicros = nScale;
+	}
+	if (pBlitMicros != nullptr)
+	{
+		*pBlitMicros = nBlit;
+	}
 }
 
 u64 BareVideoFramesChanged (void)

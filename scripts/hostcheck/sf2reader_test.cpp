@@ -114,6 +114,7 @@ static bool Open (long nSize)
 	s_nStreamReadMicros = 0;
 	s_bReadFailed       = false;
 	s_bRetryReported    = false;
+	s_StagePath[0]      = '\0';
 	return true;
 }
 
@@ -124,6 +125,7 @@ static void Close (void)
 		std::fclose (s_pStageFile);
 		s_pStageFile = nullptr;
 	}
+	s_StagePath[0] = '\0';
 }
 
 static void DropFile (void)
@@ -188,6 +190,8 @@ struct TFaultCookie
 	long nPos;
 	long nFailAt;		// donde contesta EIO (si nFailsLeft > 0)
 	int  nFailsLeft;
+	bool bStickyErr;	// simula FIL.err de FatFs (ff.c:237,4573)
+	bool bPoisoned;
 	unsigned nCalls;
 };
 
@@ -196,9 +200,19 @@ static ssize_t FaultRead (void *pCookie, char *pBuf, size_t nSize)
 	TFaultCookie *p = static_cast<TFaultCookie *> (pCookie);
 	p->nCalls++;
 
+	if (p->bPoisoned)
+	{
+		errno = EIO;
+		return -1;
+	}
+
 	if (p->nFailsLeft > 0 && p->nPos == p->nFailAt)
 	{
 		p->nFailsLeft--;
+		if (p->bStickyErr)
+		{
+			p->bPoisoned = true;
+		}
 		errno = EIO;
 		return -1;
 	}
@@ -221,6 +235,12 @@ static ssize_t FaultRead (void *pCookie, char *pBuf, size_t nSize)
 static int FaultSeek (void *pCookie, off64_t *pOff, int nWhence)
 {
 	TFaultCookie *p = static_cast<TFaultCookie *> (pCookie);
+	if (p->bPoisoned)
+	{
+		errno = EIO;
+		return -1;
+	}
+
 	long nNew = 0;
 
 	switch (nWhence)
@@ -245,13 +265,15 @@ static int FaultSeek (void *pCookie, off64_t *pOff, int nWhence)
 static int FaultClose (void * /*pCookie*/) { return 0; }
 
 static FILE *MakeFaultStream (TFaultCookie &Cookie, long nSize, long nFailAt,
-			      int nFailsLeft)
+			      int nFailsLeft, bool bStickyErr = false)
 {
 	Cookie.pData      = g_pFile;
 	Cookie.nSize      = nSize;
 	Cookie.nPos       = 0;
 	Cookie.nFailAt    = nFailAt;
 	Cookie.nFailsLeft = nFailsLeft;
+	Cookie.bStickyErr = bStickyErr;
+	Cookie.bPoisoned  = false;
 	Cookie.nCalls     = 0;
 
 	cookie_io_functions_t Funcs = {};
@@ -377,6 +399,45 @@ int main (void)
 		Check (s_nLogs == 1, "y lo dice UNA vez, no una por intento");
 		StageRead (nullptr, pOut, 1000);
 		Check (s_nLogs == 1, "y no lo repite al volver a pedirle");
+		// [5b] FatFs deja FIL.err pegado tras un FR_DISK_ERR (ff.c:237,4573):
+		// clearerr() no lo limpia y fseek() falla al instante.  Con s_StagePath
+		// informado, StageFill() cierra el FILE* envenenado y reabre el fichero.
+		Close ();
+		pFault = MakeFaultStream (Cookie, 300000, kReadBlock, 1, true);
+		Check (pFault != nullptr, "stream con FIL.err pegajoso (FatFs) se abre");
+		s_pStageFile     = pFault;
+		std::snprintf (s_StagePath, sizeof s_StagePath, "%s", kPath);
+		s_nStageSize     = 300000;
+		s_nStageCursor   = 0;
+		s_nWindowStart   = 0;
+		s_nWindowLen     = 0;
+		s_bReadFailed    = false;
+		s_bRetryReported = false;
+		s_nStageRetries  = 0;
+		s_nLogs          = 0;
+		const int nGotSticky = StageRead (nullptr, pOut, 300000);
+		Check (nGotSticky == 300000, "reabrir tras FIL.err recupera el bloque y lee el fichero entero");
+		Check (std::memcmp (pOut, g_pFile, 300000) == 0, "y los bytes tras reabrir son identicos");
+		Check (s_nLogs == 1, "y avisa del reintento UNA vez");
+		Check (s_nStageRetries == 1, "y cuenta 1 reintento");
+
+		// [5c] Si la reapertura falla (ruta inexistente), no debe colgarse ni
+		// desreferenciar nullptr en llamadas posteriores.
+		Close ();
+		pFault = MakeFaultStream (Cookie, 300000, 0, 1, true);
+		s_pStageFile     = pFault;
+		std::snprintf (s_StagePath, sizeof s_StagePath, "build/does-not-exist.sf2");
+		s_nStageSize     = 300000;
+		s_nStageCursor   = 0;
+		s_nWindowStart   = 0;
+		s_nWindowLen     = 0;
+		s_bReadFailed    = false;
+		s_bRetryReported = false;
+		s_nStageRetries  = 0;
+		s_nLogs          = 0;
+		Check (StageRead (nullptr, pOut, 1000) == 0, "si falla la reapertura devuelve 0");
+		Check (s_pStageFile == nullptr, "no deja un FILE* roto");
+		Check (StageRead (nullptr, pOut, 1000) == 0, "y una segunda llamada tras nullptr no falla");
 		Close ();
 		std::free (pOut);
 	}
