@@ -63,6 +63,12 @@ const u8 *BareNetNetMask (const TBootConfig *pConfig);
 /// \brief IPv4 default gateway for CNetSubSystem, or nullptr when unset / DHCP.
 const u8 *BareNetGateway (const TBootConfig *pConfig);
 
+/// \brief Brief cooperative kick after starting CNetSubSystem / CWPASupplicant.
+///        Long enough for wpa_supplicant to read and close SD:/wpa_supplicant.conf
+///        (~70 ms on Pi 4) before retro_load_game() touches FatFs, without
+///        blocking boot on Wi-Fi scan/association or DHCP.
+#define BARE_NET_KICK_MS		150
+
 /// \brief Bounded boot wait for Ethernet link + DHCP, in milliseconds.
 #define BARE_NET_WAIT_MS		3000
 
@@ -75,9 +81,15 @@ const u8 *BareNetGateway (const TBootConfig *pConfig);
 #define BARE_NET_OFF			0	///< net = off in boot.conf
 #define BARE_NET_READY			1	///< stack running, address available
 #define BARE_NET_NOT_READY		2	///< bounded wait expired
+#define BARE_NET_STARTING		3	///< bringing link / DHCP up in background
 
 /// \brief Format the single boot-log status line for the network phase.
 const char *BareNetDescribe (const TBootConfig *pConfig, unsigned nState,
 			     const u8 *pAddress);
+
+/// \brief Format the compact ASCII network field for the PetSis status panel.
+///        Examples: "  net off", "  net ...", "  net DHCP...", "  net 192.168.5.66".
+const char *BareNetPanel (boolean bEnabled, boolean bRunning, boolean bLinkUp,
+			  const u8 *pAddress);
 
 #endif

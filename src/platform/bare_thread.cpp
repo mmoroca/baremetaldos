@@ -168,6 +168,7 @@ boolean s_bExiting = FALSE;
 // So: no acknowledgements at all.  Whoever has the CPU uses a counter to see
 // that the other side got somewhere, then takes it back.
 boolean s_bHandedOver = FALSE;      // frontend is part way through a Yield
+boolean s_bHoldEmulator = FALSE;    // frontend is yielding to background tasks (net/WLAN)
 boolean s_bEmulatorDriving = FALSE; // emulator is between report and the
 				    // next time it gets the CPU (see below)
 
@@ -575,7 +576,11 @@ auto switchThread (const ThreadSwitchReason reason) -> ThreadSwitchReason
 	// between calls, and then it never gets scheduled again.
 	++s_nEmulatorYields;
 	s_bEmulatorDriving = TRUE;
-	CScheduler::Get ()->Yield ();
+	do
+	{
+		CScheduler::Get ()->Yield ();
+	}
+	while (s_bHoldEmulator && !s_bExiting);
 
 	// NO tope here (see the .57 note below), but a count, so the frontend can
 	// tell "DOSBox is drawing faster than the display" from "DOSBox is
@@ -591,6 +596,26 @@ auto switchThread (const ThreadSwitchReason reason) -> ThreadSwitchReason
 /// \brief The frame budget to hold emulator-driven frames to.  Fed from the
 ///\t   core's announced rate (by way of bare_video.cpp), so that a 70 Hz mode
 ///\t   is metered at 14.3 ms and not at 16.6.
+extern "C" void BareThreadYieldOthers (unsigned nRounds, unsigned nMaxMicros)
+{
+	if (nRounds == 0 || !CScheduler::IsActive () || s_bExiting)
+	{
+		return;
+	}
+
+	s_bHoldEmulator = TRUE;
+	const u64 nStart = BareMicros ();
+	for (unsigned i = 0; i < nRounds; i++)
+	{
+		CScheduler::Get ()->Yield ();
+		if (nMaxMicros != 0 && BareMicros () - nStart >= nMaxMicros)
+		{
+			break;
+		}
+	}
+	s_bHoldEmulator = FALSE;
+}
+
 extern "C" void BareThreadSetFrameBudget (unsigned nMicros)
 {
 	if (nMicros >= 5000 && nMicros <= 100000)

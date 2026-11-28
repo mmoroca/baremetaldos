@@ -791,6 +791,11 @@ void BareSysInfoGovernorTick (unsigned nFrameMicros, unsigned nBudgetMicros,
 			{
 				SetLevel (s_nLevel - 1);
 			}
+
+			// Do not fall through to governor::Judge(): a 70 Hz prompt at
+			// 600 MHz looks like an overrun and would immediately climb back
+			// up, causing a sawtooth between levels on a static screen.
+			return;
 		}
 	}
 	else

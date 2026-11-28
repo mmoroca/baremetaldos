@@ -515,14 +515,57 @@ bool    s_bRetryReported  = false;
 unsigned s_nStageRetries = 0;
 
 FILE   *s_pStageFile   = nullptr;
+char    s_StagePath[256] = {};		// kept so a FatFs FR_DISK_ERR retry can reopen
 long    s_nStageSize   = 0;
 long    s_nStageCursor = 0;		// where tsf thinks it is
 long    s_nWindowStart = 0;		// file offset of s_StageBuffer[0]
 size_t  s_nWindowLen   = 0;
 alignas(64) char s_StageBuffer[kReadBlock];
 
+bool ReopenStageFile (void)
+{
+	// On FatFs a disk_read() failure sets FIL.err = FR_DISK_ERR permanently
+	// (ff.c:237), and f_lseek()/f_read() refuse to touch the card as long as
+	// fp->err != 0 (ff.c:4573).  newlib's clearerr() only clears FILE::_flags,
+	// leaving FIL.err stuck - which in .86 aborted the 4 KB retry in 10 ms and
+	// forced LoadPlain() to re-read the entire SoundFont from byte 0.
+	// Closing and reopening allocates a fresh FIL with fp->err == 0 so Circle's
+	// EnsureDataMode() can reset the card and retry only the failed block.
+	if (s_StagePath[0] != '\0')
+	{
+		if (s_pStageFile != nullptr)
+		{
+			fclose (s_pStageFile);
+			s_pStageFile = nullptr;
+		}
+
+		s_pStageFile = fopen (s_StagePath, "rb");
+		if (s_pStageFile == nullptr)
+		{
+			return false;
+		}
+
+		setvbuf (s_pStageFile, nullptr, _IONBF, 0);
+		return true;
+	}
+
+	if (s_pStageFile == nullptr)
+	{
+		return false;
+	}
+
+	clearerr (s_pStageFile);
+	return true;
+}
+
 bool StageFill (void)
 {
+	if (s_pStageFile == nullptr)
+	{
+		s_nWindowLen = 0;
+		return false;
+	}
+
 	const long nLeft = s_nStageSize - s_nStageCursor;
 	if (nLeft <= 0)
 	{
@@ -568,9 +611,13 @@ bool StageFill (void)
 		for (unsigned nAttempt = 0; bIoError && nAttempt < 2 && nRead != nWant;
 		     nAttempt++)
 		{
-			// The failed fread() left the error flag set: without clearerr()
-			// the next one fails immediately at the same offset.
-			clearerr (s_pStageFile);
+			// Reopen the file when we know its path so FatFs allocates a fresh
+			// FIL without a sticky FR_DISK_ERR; fall back to clearerr() only
+			// for synthetic host-test streams that have no path.
+			if (!ReopenStageFile ())
+			{
+				break;
+			}
 			if (fseek (s_pStageFile, s_nStageCursor + static_cast<long> (nRead),
 				   SEEK_SET) != 0)
 			{
@@ -788,6 +835,7 @@ bool OpenStage (const char *pPath)
 	s_bReadFailed    = false;
 	s_bRetryReported = false;
 	s_nStageRetries  = 0;
+	snprintf (s_StagePath, sizeof s_StagePath, "%s", pPath);
 
 	// Will it fit?  A SoundFont of any size can land on the card - that is the
 	// user's choice - and TinySoundFont turns every 16-bit sample into a float,
@@ -828,6 +876,7 @@ void CloseStage (void)
 		fclose (s_pStageFile);
 		s_pStageFile = nullptr;
 	}
+	s_StagePath[0] = '\0';
 	s_nWindowLen = 0;
 }
 

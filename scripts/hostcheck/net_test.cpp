@@ -95,6 +95,24 @@ int main (void)
 	Check (strcmp (BareNetDescribe (&Cfg, BARE_NET_NOT_READY, nullptr),
 		       "net: fixed not up after boot wait") == 0,
 	       "describe fixed not up");
+	Check (strcmp (BareNetDescribe (&DhcpCfg, BARE_NET_STARTING, nullptr),
+		       "net: DHCP starting in background") == 0,
+	       "describe DHCP starting in background");
+	Check (strcmp (BareNetDescribe (&Cfg, BARE_NET_STARTING, nullptr),
+		       "net: fixed starting in background") == 0,
+	       "describe fixed starting in background");
+
+	// 6. PetSis status panel network field formatting.
+	Check (strcmp (BareNetPanel (FALSE, FALSE, FALSE, nullptr), "  net off") == 0,
+	       "panel net off");
+	Check (strcmp (BareNetPanel (TRUE, FALSE, FALSE, nullptr), "  net ...") == 0,
+	       "panel net connecting (no link)");
+	Check (strcmp (BareNetPanel (TRUE, FALSE, TRUE, nullptr), "  net DHCP...") == 0,
+	       "panel net link up waiting DHCP");
+	Check (strcmp (BareNetPanel (TRUE, TRUE, TRUE, Addr), "  net 192.168.1.77") == 0,
+	       "panel net connected with IPv4");
+	Check (strcmp (BareNetPanel (TRUE, TRUE, TRUE, nullptr), "  net DHCP...") == 0,
+	       "panel net running without address falls back safely");
 
 	printf ("\n%u fallos\n", s_nErrors);
 	return s_nErrors == 0 ? 0 : 1;

@@ -33,6 +33,7 @@
 #include <cstdio>
 #include "platform/bare_env.h"
 #include "platform/bare_net.h"
+#include "platform/bare_sdlnet.h"
 #include "platform/bare_storage.h"
 
 #include <circle/logger.h>
@@ -67,6 +68,8 @@ CKernel::CKernel (void)
 	m_pWLAN (nullptr),
 	m_pNet (nullptr),
 	m_pWPASupplicant (nullptr),
+	m_bNetStatic (FALSE),
+	m_bNetLoggedUp (FALSE),
 	m_nBootLogLevel (2),
 	m_bReportForced (FALSE),
 	m_nStatusLine (0),
@@ -249,6 +252,23 @@ const char *CKernel::PickContent (void) const
 	return DOSBOX_GAME_DIR_ABS;
 }
 
+const char *CKernel::NetPanelText (void) const
+{
+	if (m_pNet == nullptr)
+	{
+		return BareNetPanel (FALSE, FALSE, FALSE, nullptr);
+	}
+
+	if (m_pNet->IsRunning ())
+	{
+		u8 Address[4];
+		m_pNet->GetConfig ()->GetIPAddress ()->CopyTo (Address);
+		return BareNetPanel (TRUE, TRUE, TRUE, Address);
+	}
+
+	return BareNetPanel (TRUE, FALSE, m_pNet->GetNetDeviceLayer ()->IsRunning (), nullptr);
+}
+
 boolean CKernel::Initialize (void)
 {
 	if (!CStdlibAppStdio::Initialize ())
@@ -364,54 +384,42 @@ boolean CKernel::Initialize (void)
 
 		if (bNetUp)
 		{
+			m_bNetStatic = Config.bHaveIP ? TRUE : FALSE;
 			CGlueNetworkInit (*m_pNet);
+			BareSDLNetAttach (m_pNet);
 
+			// Non-blocking bring-up: kick CNetTask + wpa_supplicant briefly
+			// (<= BARE_NET_KICK_MS) so wpa_supplicant finishes reading and
+			// closing SD:/wpa_supplicant.conf (~70 ms on Pi 4) before
+			// retro_load_game() touches FatFs, without stalling boot for 8+ s
+			// waiting for Wi-Fi scan/association or DHCP.  The frame loop
+			// yields every frame so link + DHCP complete in the background,
+			// and both dosbox.log and the PetSis status panel report the IP
+			// as soon as it comes up.
 			const u64 nStartMicros = BareMicros ();
-			const u64 nBoundMicros = static_cast<u64> (
-				Device == NetDeviceTypeWLAN
-					? BARE_NET_WLAN_WAIT_MS
-					: BARE_NET_WAIT_MS) * 1000ULL;
+			const u64 nKickMicros = static_cast<u64> (BARE_NET_KICK_MS) * 1000ULL;
 
-			boolean bLinkSeen = FALSE;
-			u64 nLinkMicros = 0;
-
-			while (BareMicros () - nStartMicros < nBoundMicros)
+			do
 			{
+				CScheduler::Get ()->Yield ();
 				if (m_pNet->IsRunning ())
 				{
 					break;
 				}
-
-				if (m_pNet->GetNetDeviceLayer ()->IsRunning ())
-				{
-					if (!bLinkSeen)
-					{
-						bLinkSeen = TRUE;
-						nLinkMicros = BareMicros ();
-					}
-					else if (BareMicros () - nLinkMicros
-						 >= static_cast<u64> (BARE_NET_DHCP_GRACE_MS) * 1000ULL)
-					{
-						break;
-					}
-				}
-
-				CScheduler::Get ()->Yield ();
 			}
+			while (BareMicros () - nStartMicros < nKickMicros);
 
 			if (m_pNet->IsRunning ())
 			{
 				u8 Address[4];
 				m_pNet->GetConfig ()->GetIPAddress ()->CopyTo (Address);
+				BareSDLNetSetLocalAddress (Address);
+				m_bNetLoggedUp = TRUE;
 				Report ("%s", BareNetDescribe (&Config, BARE_NET_READY, Address));
 			}
 			else
 			{
-				const boolean bLinkNow = m_pNet->GetNetDeviceLayer ()->IsRunning ();
-				Report ("%s%s",
-					BareNetDescribe (&Config, BARE_NET_NOT_READY, nullptr),
-					bLinkNow ? "; link is up, DHCP still asking"
-						 : "; no link yet");
+				Report ("%s", BareNetDescribe (&Config, BARE_NET_STARTING, nullptr));
 			}
 		}
 
@@ -560,6 +568,7 @@ boolean CKernel::Initialize (void)
 	}
 
 	m_bDisplayOwned = TRUE;
+	BareLogDetachConsole ();
 	m_nStatusLine = 0;
 	BareVideoStatusReset ();
 	Report ("BM-DOS %s - DOSBox on baremetal Raspberry Pi", DOSBOX_SNAPSHOT);
@@ -882,9 +891,9 @@ static unsigned s_PaceMicrosPublished = 0;	// 0 until the first second is measur
 ///
 /// \return A pointer to a static buffer.  Not reentrant, and not meant to be:
 ///\t   it is called once per second from the frame loop.
-const char *BuildPanel (void)
+const char *BuildPanel (const char *pNetPanel)
 {
-	static char Panel[192];
+	static char Panel[256];
 
 	unsigned nArmMHz = 0;
 	unsigned nVpuMHz = 0;
@@ -1041,18 +1050,20 @@ const char *BuildPanel (void)
 		// and did not fit 1024 - the kind of thing that only shows up on the
 		// board, hence the arithmetic written down.
 		snprintf (Panel, sizeof Panel,
-			  "%s  %u cores  %u MHz  %uC%s  %s%s  fr %uus  %s %u/%u  drop %u",
+			  "%s  %u cores  %u MHz  %uC%s  %s%s  fr %uus  %s %u/%u  drop %u%s",
 			  BareSysInfoBoardName (), BareSysInfoCores (),
 			  nArmMHz, nCelsius, pThrottle, pGovernor, Pace,
 			  s_PaceCallMicros,
-			  BareAudioDeviceName (), nFree, nSize, s_PaceDropped);
+			  BareAudioDeviceName (), nFree, nSize, s_PaceDropped,
+			  pNetPanel != nullptr ? pNetPanel : "");
 	}
 	else
 	{
 		snprintf (Panel, sizeof Panel,
-			  "%s  %u cores  %u MHz  %uC%s  no audio  %s",
+			  "%s  %u cores  %u MHz  %uC%s  no audio  %s%s",
 			  BareSysInfoBoardName (), BareSysInfoCores (),
-			  nArmMHz, nCelsius, pThrottle, Pace);
+			  nArmMHz, nCelsius, pThrottle, Pace,
+			  pNetPanel != nullptr ? pNetPanel : "");
 	}
 
 	return Panel;
@@ -1200,6 +1211,7 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 	u64 nPaceDupedStart = 0;		// BareVideoDuplicatePresents() at the start
 	u64 nPaceDroppedStart = 0;		// BareAudioDroppedSamples() at the start
 	u64 nPaceCallMicros = 0;		// sum of retro_run() durations this window
+	u64 nPaceYieldMicros = 0;		// sum of end-of-frame network yield durations
 	u64 nWaitMicros = 0;			// sum of the time this loop spent waiting
 	u64 nPaceMicrosStart = 0;
 
@@ -1236,7 +1248,13 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 		// stall to the watchdog, which is not.
 		if (BareCorePaused ())
 		{
-			CTimer::SimpleMsDelay (20);
+			const u64 nPauseEnd = BareMicros () + 20000ULL;
+			BareThreadYieldOthers (64, 19000);
+			const u64 nPauseNow = BareMicros ();
+			if (nPauseNow < nPauseEnd)
+			{
+				CTimer::SimpleusDelay (static_cast<unsigned> (nPauseEnd - nPauseNow));
+			}
 
 			// Re-anchor the pacer on resume: the machine did not run
 			// during the pause, so the frame index must not bill it for
@@ -1263,7 +1281,18 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 				{
 					nZeroWaitFrames++;
 				}
-				CTimer::SimpleusDelay (static_cast<unsigned> (nWait));
+				// Spend spare pacer time yielding to Circle's background tasks
+				// (wifireader, CNetTask, wpa_supplicant) while holding the
+				// emulator task parked, then busy-wait only the final sub-ms.
+				if (nWait > 500)
+				{
+					BareThreadYieldOthers (64, static_cast<unsigned> (nWait - 300));
+				}
+				const u64 nAfterYield = BareMicros ();
+				if (nDue > nAfterYield)
+				{
+					CTimer::SimpleusDelay (static_cast<unsigned> (nDue - nAfterYield));
+				}
 				nWaitMicros += nWait;
 			}
 			else
@@ -1410,24 +1439,54 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 		if (nNow - nPacerWindowStart >= PacerWindowMicros)
 		{
 			const u64 nPerFrame = (nNow - nPacerWindowStart) / nPacerWindowFrames;
+			const unsigned nAvgCallUs = nPaceFrames != 0
+				? static_cast<unsigned> (nPaceCallMicros / nPaceFrames)
+				: 0;
+			const unsigned nAvgYieldUs = nPaceFrames != 0
+				? static_cast<unsigned> (nPaceYieldMicros / nPaceFrames)
+				: 0;
+			unsigned nVidScaleUs = 0;
+			unsigned nVidBlitUs = 0;
+			BareVideoTimingTake (&nVidScaleUs, &nVidBlitUs);
 
+			static unsigned s_nOkPaceSeconds = 0;
 			if (nZeroWaitFrames * 2 >= nPacerWindowFrames)
 			{
 				Report ("pace: %llu/%llu frames never waited, %llu us/frame"
-					" (budget %u) - the pacer is not working",
+					" (budget %u, call %u yld %u vid %u+%uus) - the pacer is not working",
 					(unsigned long long) nZeroWaitFrames,
 					(unsigned long long) nPacerWindowFrames,
 					(unsigned long long) nPerFrame,
-					static_cast<unsigned> (nFrameMicros));
+					static_cast<unsigned> (nFrameMicros),
+					nAvgCallUs, nAvgYieldUs,
+					nVidScaleUs, nVidBlitUs);
 				bPacerComplained = TRUE;
+				s_nOkPaceSeconds = 0;
 			}
 			else if (bPacerComplained)
 			{
-				Report ("pace: back to %llu us/frame, %llu late of %llu",
+				Report ("pace: back to %llu us/frame, %llu late of %llu"
+					" (call %u yld %u vid %u+%uus)",
 					(unsigned long long) nPerFrame,
 					(unsigned long long) nLateFrames,
-					(unsigned long long) nPacerWindowFrames);
+					(unsigned long long) nPacerWindowFrames,
+					nAvgCallUs, nAvgYieldUs,
+					nVidScaleUs, nVidBlitUs);
 				bPacerComplained = FALSE;
+				s_nOkPaceSeconds = 0;
+			}
+			else if (++s_nOkPaceSeconds >= 10)
+			{
+				const unsigned nWaitPct = nNow > nPaceMicrosStart
+					? static_cast<unsigned> (nWaitMicros * 100 / (nNow - nPaceMicrosStart))
+					: 0;
+				Report ("pace: ok %llu us/frame, %llu fps"
+					" (call %u yld %u vid %u+%uus, wait %u%%)",
+					(unsigned long long) nPerFrame,
+					(unsigned long long) nPacerWindowFrames,
+					nAvgCallUs, nAvgYieldUs,
+					nVidScaleUs, nVidBlitUs, nWaitPct);
+				s_nOkPaceSeconds = 0;
 			}
 
 			// The rates, for the panel.  Presented counts what actually
@@ -1490,6 +1549,7 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 			nPaceDrives = 0;
 			nPaceBoundsStart = nPaceBounds;
 			nPaceCallMicros = 0;
+			nPaceYieldMicros = 0;
 
 			nPacerWindowStart = nNow;
 			nPacerWindowFrames = 0;
@@ -1570,6 +1630,45 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 			(void) BareVideoScreenshot ();
 		}
 
+		// Cooperative slice for Circle's network/WLAN tasks (wifireader,
+		// CNetTask, wpa_supplicant).  Circle's Plan 9 compatibility layer
+		// (p9proc.cpp:97-114) calls Yield() inside every qlock() and
+		// qunlock(), so BCM43456 ether4330.c needs 18 Yield() round-trips
+		// per RX packet (12 in intwait + 6 in wlreadpkt) and 5 per TX
+		// packet (txstart).  .89 dropped this slice from 16 to 2 rounds
+		// once DHCP came up, which capped wifireader below Doom's 35 Hz
+		// lockstep packet rate (~805 yields/s).  64 rounds capped at 2 ms
+		// drains up to 3 full packets per frame and costs ~0.2 ms when
+		// idle (wpa_supplicant and netphy sleep; wifireader checks one
+		// MMIO register and yields).
+		if (m_pNet != nullptr)
+		{
+			const u64 nYieldStart = BareMicros ();
+			BareThreadYieldOthers (64, 2000);
+			nPaceYieldMicros += BareMicros () - nYieldStart;
+		}
+
+		// Background network completion: once link + DHCP finish during normal
+		// emulation, sync the local IP into BareSDLNet, record it once in the
+		// log, and refresh the PetSis panel immediately if it is on screen.
+		boolean bNetJustCameUp = FALSE;
+		if (m_pNet != nullptr && !m_bNetLoggedUp && m_pNet->IsRunning ())
+		{
+			u8 Address[4];
+			m_pNet->GetConfig ()->GetIPAddress ()->CopyTo (Address);
+			BareSDLNetSetLocalAddress (Address);
+			m_bNetLoggedUp = TRUE;
+			bNetJustCameUp = TRUE;
+
+			CLogger::Get ()->Write (GetKernelName (), LogNotice,
+						"net: %s %u.%u.%u.%u up",
+						m_bNetStatic ? "fixed" : "DHCP",
+						static_cast<unsigned> (Address[0]),
+						static_cast<unsigned> (Address[1]),
+						static_cast<unsigned> (Address[2]),
+						static_cast<unsigned> (Address[3]));
+		}
+
 		// Deferred log flush: runs here between frames, never from inside
 		// CLogger::Write(), so logging can never re-enter FatFs / CEMMCDevice.
 		BareLogTick ();
@@ -1608,18 +1707,19 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 				{
 					nLastPanelMicros = BareMicros ();
 					BareSysInfoRefresh ();
-					BareVideoFooter (0, BuildPanel ());
+					BareVideoFooter (0, BuildPanel (NetPanelText ()));
 				}
 			}
 
-			if (bPanelVisible && BareMicros () - nLastPanelMicros > 1000000)
+			if (bPanelVisible
+			    && (bNetJustCameUp || BareMicros () - nLastPanelMicros > 1000000))
 			{
 				nLastPanelMicros = BareMicros ();
 				BareSysInfoRefresh ();
 
 				// Cheap when the text has not changed; the slot only stores
 				// it.  The next present() paints it.
-				BareVideoFooter (0, BuildPanel ());
+				BareVideoFooter (0, BuildPanel (NetPanelText ()));
 			}
 		}
 

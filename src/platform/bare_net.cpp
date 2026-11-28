@@ -88,6 +88,40 @@ const char *BareNetDescribe (const TBootConfig *pConfig, unsigned nState,
 		return Buffer;
 	}
 
+	if (nState == BARE_NET_STARTING)
+	{
+		snprintf (Buffer, sizeof Buffer, "net: %s starting in background", pMode);
+		return Buffer;
+	}
+
 	snprintf (Buffer, sizeof Buffer, "net: %s not up after boot wait", pMode);
 	return Buffer;
+}
+
+const char *BareNetPanel (boolean bEnabled, boolean bRunning, boolean bLinkUp,
+			  const u8 *pAddress)
+{
+	static char Buffer[32];
+
+	if (!bEnabled)
+	{
+		return "  net off";
+	}
+
+	if (bRunning && pAddress != nullptr)
+	{
+		snprintf (Buffer, sizeof Buffer, "  net %u.%u.%u.%u",
+			  static_cast<unsigned> (pAddress[0]),
+			  static_cast<unsigned> (pAddress[1]),
+			  static_cast<unsigned> (pAddress[2]),
+			  static_cast<unsigned> (pAddress[3]));
+		return Buffer;
+	}
+
+	if (bLinkUp)
+	{
+		return "  net DHCP...";
+	}
+
+	return "  net ...";
 }

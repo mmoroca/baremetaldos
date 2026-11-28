@@ -102,6 +102,11 @@ private:
 	CBcm4343Device *m_pWLAN;
 	CNetSubSystem  *m_pNet;
 	CWPASupplicant *m_pWPASupplicant;
+	boolean         m_bNetStatic;
+	boolean         m_bNetLoggedUp;
+
+	/// \brief Format the compact network status field for the PetSis panel.
+	const char *NetPanelText (void) const;
 
 	/// \brief How much of the boot is written to the screen once the port owns
 	///	   it: 2 = everything, 1 = this port's lines only (boot.conf

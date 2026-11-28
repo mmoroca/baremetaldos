@@ -38,8 +38,8 @@
 # Version stamp.  Printed by "make check" and "make version" so that a support
 # conversation can start with "which snapshot are you running?" instead of
 # guessing.  Bump it whenever the build system changes.
-PROJECT_SNAPSHOT ?= 2026-11-27.84
-PROJECT_SNAPSHOT_DATE ?= 2026-11-27
+PROJECT_SNAPSHOT ?= 2026-11-28.94
+PROJECT_SNAPSHOT_DATE ?= 2026-11-28
 
 # Raspberry Pi model: 3, 4 or 5.  4 is the default because it is the sweet
 # spot for this emulator (AArch64, fast enough for the interpreter core).
@@ -246,7 +246,7 @@ DOSBOX_INCLUDES = \
 DOSBOX_DEFINES := \
 	-D__LIBRETRO__ \
 	-DWITH_FAKE_SDL \
-	-DC_IPX=0 \
+	-DC_IPX=1 \
 	-DC_MODEM=0 \
 	-DFMT_HEADER_ONLY \
 	-DGIT_VERSION=\"baremetal\" \
@@ -571,6 +571,7 @@ APP_SRCS := \
 	src/platform/bare_time.cpp \
 	src/platform/bare_logtee.cpp \
 	src/platform/bare_net.cpp \
+	src/platform/bare_sdlnet.cpp \
 	src/platform/bare_fs.cpp \
 	src/platform/bare_freespace.cpp \
 	src/platform/bare_sysinfo.cpp \
@@ -665,6 +666,8 @@ DOSBOX_CORE_SRCS := \
 	$(DOSBOX_DIR)/src/hardware/gus.cpp \
 	$(DOSBOX_DIR)/src/hardware/hardware.cpp \
 	$(DOSBOX_DIR)/src/hardware/iohandler.cpp \
+	$(DOSBOX_DIR)/src/hardware/ipx.cpp \
+	$(DOSBOX_DIR)/src/hardware/ipxserver.cpp \
 	$(DOSBOX_DIR)/src/hardware/joystick.cpp \
 	$(DOSBOX_DIR)/src/hardware/keyboard.cpp \
 	$(DOSBOX_DIR)/src/hardware/mame/fmopl.cpp \
@@ -1260,8 +1263,10 @@ check-dynarec:
 # not pretend to have compared anything.
 ifneq ($(wildcard $(DOSBOX_DIR)/libretro/src/libretro_core_options.h),)
 COREOPTS_HDR = $(DOSBOX_DIR)/libretro/src/libretro_core_options.h
+COREOPTS_CPP = $(DOSBOX_DIR)/libretro/src/libretro_core_options.cpp
 else
 COREOPTS_HDR =
+COREOPTS_CPP =
 endif
 
 # The horizontal half of the image smoothing (ResampleRowBox in bare_video.cpp),
@@ -1353,7 +1358,7 @@ check-coreopts:
 	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow \
 		-I$(CURDIR)/src/platform \
 		-o build/coreopts_test scripts/hostcheck/coreopts_test.cpp
-	@build/coreopts_test $(COREOPTS_HDR)
+	@build/coreopts_test $(COREOPTS_HDR) $(COREOPTS_CPP)
 
 # When this port is allowed to talk to the core about its game port, and where
 # the call sits in bare_libretro.cpp.  .61 put it before retro_load_game() and
@@ -1378,7 +1383,7 @@ check-dynarec-hook:
 	@DOSBOX_DIR="$(DOSBOX_DIR)" HOST_CXX="$(HOST_CXX)" \
 		sh scripts/hostcheck/check-dynarec-hook.sh
 
-.PHONY: check-logtee check-net
+.PHONY: check-logtee check-net check-sdlnet
 check-logtee:
 	@sh scripts/hostcheck/setup.sh > /dev/null
 	@mkdir -p build
@@ -1396,12 +1401,21 @@ check-net:
 		-o build/net_test scripts/hostcheck/net_test.cpp
 	@cd build/netcheck && ../net_test
 
+check-sdlnet:
+	@sh scripts/hostcheck/setup.sh > /dev/null
+	@mkdir -p build
+	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow -Werror \
+		-I$(CURDIR)/scripts/hostcheck -I$(CURDIR)/src/platform \
+		-o build/sdlnet_test \
+		scripts/hostcheck/sdlnet_test.cpp src/platform/bare_sdlnet.cpp
+	@./build/sdlnet_test
+
 .PHONY: check-host
 
 # Everything that can be checked without the ARM toolchain, in the order that
 # makes failure cheapest to read: the contract, then our kernel, then the
 # config parser.  This is the target to run before a cross build.
-check-host: check-platform check-kernel check-bootconf check-logtee check-net check-scaling check-dynarec \
+check-host: check-platform check-kernel check-bootconf check-logtee check-net check-sdlnet check-scaling check-dynarec \
             check-coreopts check-status check-sf2reader check-resample check-storage \
             check-governor check-portorder check-dynarec-hook
 print-srcs:

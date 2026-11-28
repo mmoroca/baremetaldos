@@ -45,9 +45,8 @@
 // No POSIX process/mman/socket layer in Circle.
 #undef  C_HAVE_MPROTECT
 
-// No IPX (needs SDL_net or BSD sockets).  DOSBox falls back to no networking.
-#undef  C_IPX
-#define C_IPX 0
+// IPX over UDP is controlled by -DC_IPX=1 in the Makefile and backed by
+// src/platform/bare_sdlnet.cpp (over Circle's CSocket).  Do not undefine it here.
 
 // No modem/serial emulation that talks to a host device.  The dummy serial
 // port (used by some games to probe COM1) stays available.

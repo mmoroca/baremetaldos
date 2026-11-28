@@ -157,6 +157,10 @@ void    BareVideoStatusEnable (void);
 u64     BareVideoFramesPresented (void);
 u64     BareVideoMicrosSinceLastFrame (void);
 
+/// \brief Average video presentation cost (CPU scale vs SetArea DMA blit) in
+///\t   microseconds since the last call, then reset the accumulators.
+void    BareVideoTimingTake (unsigned *pScaleMicros, unsigned *pBlitMicros);
+
 /// \brief Frames that were not identical to the one before them.
 ///
 /// The companion of BareVideoFramesPresented(), and the difference between
@@ -477,6 +481,11 @@ unsigned BareThreadEmulatorYields (void);
 ///\t   time the scheduler gives it the CPU.
 boolean BareThreadEmulatorDriving (void);
 
+/// \brief Cooperative yields from the main task while holding the emulator task
+///        at its frame boundary, so Circle's background tasks (wifireader,
+///        CNetTask, wpa_supplicant) can progress without running DOSBox early.
+void BareThreadYieldOthers (unsigned nRounds, unsigned nMaxMicros);
+
 // --- the dynamic recompiler (bare_dynarec.cpp) --------------------------
 //
 // One job: make the code cache executable.  Circle maps everything above the
@@ -607,6 +616,11 @@ extern "C" s16 BareJoypadAxis (unsigned nIndex, unsigned nId);
 /// \brief Start mirroring Circle's logger into a file on the SD card.
 ///        Failure to open the file is non-fatal (logging stays on screen/serial).
 void BareLogOpen (const char *pPath);
+
+/// \brief Stop forwarding CLogger lines to Circle's hidden tty1 console once
+///        BareVideoInit() owns the display (saves a 3.6 MB framebuffer scroll
+///        memcpy per log line; serial logdev=ttyS1 and SD:/dosbox.log stay on).
+void BareLogDetachConsole (void);
 
 /// \brief Periodic deferred flush, called from CKernel::Run() between frames.
 ///        Only this function (plus BareLogFlush/Close) ever touches FatFs/SD.

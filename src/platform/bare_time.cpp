@@ -50,6 +50,7 @@
 #include "bare_logtee.h"
 
 #include <circle/device.h>
+#include <circle/devicenameservice.h>
 #include <circle/logger.h>
 #include <circle/timer.h>
 
@@ -339,6 +340,11 @@ public:
 	{
 	}
 
+	void DetachOriginalTarget (void)
+	{
+		m_pOrigTarget = nullptr;
+	}
+
 	virtual int Write (const void *pBuffer, size_t nCount) override
 	{
 		int nResult = static_cast<int> (nCount);
@@ -398,6 +404,36 @@ void BareLogOpen (const char *pPath)
 #endif
 	CLogger::Get ()->Write (FromTime, LogNotice,
 				"log: writing %s (BM-DOS %s)", pPath, DOSBOX_SNAPSHOT);
+}
+
+void BareLogDetachConsole (void)
+{
+	// Once BareVideoInit() owns the HDMI display, Circle's tty1 console
+	// (CScreenDevice) is hidden forever.  Keeping it as CLogger's target makes
+	// every single log line execute CTerminalDevice::Scroll() (3.6 MB memcpy
+	// at 1280x720x32, ~12 ms/line at 600 MHz -> ~2 s wasted during boot plus
+	// one 3.6 MB stall per second for every `pace:` line during emulation).
+	// Only detach tty1: a serial logdev (ttyS1) keeps receiving every line.
+	CDevice *pConsole = CDeviceNameService::Get ()->GetDevice ("tty1", FALSE);
+	if (pConsole == nullptr)
+	{
+		return;
+	}
+
+	if (s_pLogTee != nullptr)
+	{
+		if (s_pOrigLogTarget == pConsole)
+		{
+			s_pLogTee->DetachOriginalTarget ();
+			s_pOrigLogTarget = nullptr;
+		}
+		return;
+	}
+
+	if (CLogger::Get ()->GetTarget () == pConsole)
+	{
+		CLogger::Get ()->SetNewTarget (nullptr);
+	}
 }
 
 void BareLogTick (void)
