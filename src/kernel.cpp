@@ -73,7 +73,8 @@ CKernel::CKernel (void)
 	m_nBootLogLevel (2),
 	m_bReportForced (FALSE),
 	m_nStatusLine (0),
-	m_bDisplayOwned (FALSE)
+	m_bDisplayOwned (FALSE),
+	m_bRebootAfterSetup (FALSE)
 {
 }
 
@@ -218,10 +219,18 @@ void CKernel::Report (const char *pFormat, ...)
 	// anyone watching with a cable, and it is the log that survives a hang.
 	CLogger::Get ()->Write (GetKernelName (), LogNotice, "%s", Buffer);
 
-	// m_nBootLogLevel == 0 silences this port's progress, but never a failure:
-	// a boot that stops because the display mode does not match has to say so on
-	// the screen even when boot_log=off, or the card looks dead.
-	if (!m_bDisplayOwned || (m_nBootLogLevel == 0 && !m_bReportForced))
+	if (!m_bDisplayOwned)
+	{
+		return;
+	}
+
+	if (m_bReportForced)
+	{
+		BareVideoStatusPrintForced (Buffer);
+		return;
+	}
+
+	if (m_nBootLogLevel == 0)
 	{
 		return;
 	}
@@ -299,10 +308,10 @@ boolean CKernel::Initialize (void)
 	TBootConfig Config;
 	ReadBootConfig (&Config);
 
-	// Mirror Circle's logger to SD:/dosbox.log (unless log_file = off) right
-	// after SD: is mounted, so network / WLAN / core messages are all recorded
-	// on the card even without a serial cable.
-	if (Config.bHaveLogFile)
+	// Mirror Circle's logger to SD:/dosbox.log when logging is enabled.
+	// boot_log = off means NO log at all (neither screen nor SD file), even if
+	// log_file keeps its default SD:/dosbox.log.
+	if (Config.bHaveLogFile && strcmp (Config.BootLog, "off") != 0)
 	{
 		BareLogOpen (Config.LogFile);
 	}
@@ -447,8 +456,11 @@ boolean CKernel::Initialize (void)
 		m_nBootLogLevel = 0;
 	}
 
-	// And told to the core's log path, which is the side that paints.
+	// And told to both the core's log path and the video status overlay, so
+	// boot_log = off silences direct BareVideoStatusPrint() debug lines (such
+	// as fb:, core: entering retro_load_game, switchThread timeout) as well.
 	BareLogSetDisplayLevel (m_nBootLogLevel);
+	BareVideoStatusSetMuted (m_nBootLogLevel == 0 ? TRUE : FALSE);
 
 	// --- cmdline.txt has the last word on the display mode ------------------
 	//
@@ -571,8 +583,18 @@ boolean CKernel::Initialize (void)
 	BareLogDetachConsole ();
 	m_nStatusLine = 0;
 	BareVideoStatusReset ();
-	Report ("BM-DOS %s - DOSBox on baremetal Raspberry Pi", DOSBOX_SNAPSHOT);
-	Report ("by @mmoroca & arena.ai 2026");
+	{
+		char Header0[96];
+		snprintf (Header0, sizeof Header0,
+			  "BM-DOS %s - DOSBox on baremetal Raspberry Pi", DOSBOX_SNAPSHOT);
+		const char *const Header1 = "by @mmoroca & arena.ai 2026";
+		CLogger::Get ()->Write (GetKernelName (), LogNotice, "%s", Header0);
+		CLogger::Get ()->Write (GetKernelName (), LogNotice, "%s", Header1);
+		// Always show the BM-DOS welcome box during boot, even when
+		// boot_log = off, and pin it explicitly so internal debug prints can
+		// never take its two slots.
+		BareVideoStatusSetHeader (Header0, Header1);
+	}
 	Report ("Display %ux%u", Config.nWidth, Config.nHeight);
 
 	// --- scheduler ---------------------------------------------------------
@@ -610,6 +632,74 @@ boolean CKernel::Initialize (void)
 	}
 
 	Report ("input: ok");
+
+	// --- optional BIOS Setup window (F2 / DEL at boot) --------------------
+	// Shown below the BM-DOS welcome box even when boot_log = off so a user
+	// can always reach Setup before dosbox-core starts.  If the user saves
+	// changes, Initialize() returns TRUE with m_bRebootAfterSetup armed so
+	// Run() -> Cleanup() flushes SD and reboots cleanly.  If they exit with
+	// ESC without saving, the welcome box is restored and DOS boots directly.
+	{
+		constexpr unsigned KeyDelete = 127u;	// RETROK_DELETE
+		constexpr unsigned KeyF2     = 283u;	// RETROK_F2
+
+		BareVideoStatusPrintForced ("Press F2 or DEL to enter Setup...");
+		BareInputSetUIMode (TRUE);
+
+		boolean bEnterSetup = FALSE;
+		const u64 nDeadline = BareMicros () + 1800000ULL;
+		while (BareMicros () < nDeadline)
+		{
+			BareInputPoll ();
+
+			unsigned nKey = 0;
+			u8 ucMods = 0;
+			boolean bDown = FALSE;
+			while (BareInputPopUIKey (&nKey, &ucMods, &bDown))
+			{
+				if (bDown && (nKey == KeyF2 || nKey == KeyDelete))
+				{
+					bEnterSetup = TRUE;
+					break;
+				}
+			}
+			if (bEnterSetup)
+			{
+				break;
+			}
+			CScheduler::Get ()->MsSleep (15);
+		}
+
+		BareInputSetUIMode (FALSE);
+
+		if (bEnterSetup)
+		{
+			const boolean bSaved = BareSetupRun (BareSysInfoBoardName (),
+							     DOSBOX_SNAPSHOT, FALSE);
+			if (bSaved)
+			{
+				m_bRebootAfterSetup = TRUE;
+				return TRUE;
+			}
+
+			// User exited Setup without saving: restore clean boot screen
+			// and continue straight into DOS without rebooting.
+			BareVideoFill (0x00000000);
+			BareVideoStatusReset ();
+			{
+				char Header0[96];
+				snprintf (Header0, sizeof Header0,
+					  "BM-DOS %s - DOSBox on baremetal Raspberry Pi",
+					  DOSBOX_SNAPSHOT);
+				BareVideoStatusSetHeader (Header0, "by @mmoroca & arena.ai 2026");
+			}
+		}
+
+		// Show immediate feedback once the Setup key window ends so the user
+		// sees BM-DOS is loading (especially noticeable when loading a large
+		// SoundFont .sf2 or when boot_log = off).
+		BareVideoStatusPrintForced ("Starting BM-DOS...");
+	}
 
 	// --- report what we found --------------------------------------------
 	const char *pContent = PickContent ();
@@ -891,7 +981,7 @@ static unsigned s_PaceMicrosPublished = 0;	// 0 until the first second is measur
 ///
 /// \return A pointer to a static buffer.  Not reentrant, and not meant to be:
 ///\t   it is called once per second from the frame loop.
-const char *BuildPanel (const char *pNetPanel)
+const char *BuildPanel (unsigned nMode, const char *pNetPanel)
 {
 	static char Panel[256];
 
@@ -901,24 +991,6 @@ const char *BuildPanel (const char *pNetPanel)
 	BareSysInfoGet (&nArmMHz, &nVpuMHz, &nCelsius);
 	(void) nVpuMHz;	// read for completeness; the panel shows the ARM domain
 
-	// The ARM domain, not four cores.  There is one clock tree on a Pi 4 and
-	// the firmware reports one rate for it, so four numbers would be the same
-	// number written four times - and the one attempt to read them separately
-	// (PROPTAG_GET_CLOCK_RATE_MEASURED) came back empty on real hardware, which
-	// is why the panel once said "core?".
-	//
-	// .60 puts back the board model and the core count.  .59 had dropped them to
-	// buy characters for "fr" and "dup", and that was the wrong trade: without
-	// the model, "1800 MHz" on a Pi 400 looks like a governor stuck at the level
-	// of a different board, and the frequency cannot be read at all.  What went
-	// instead is "MHz" after nothing and the "arm" prefix (see the width note
-	// below), and "L1/3" stays because it is the governor's own account.
-
-	// The firmware's throttling bits (PROPTAG_GET_THROTTLED returns a mask, not
-	// a level).  The four "now" bits come first, because they are the ones that
-	// explain a slow frame; under-voltage is last but is the most common cause
-	// on a Pi 4 and the one that silently cancels the clock the governor asked
-	// for.
 	const unsigned nFirmware = BareSysInfoFirmwareMode ();
 	const char *pThrottle = "";
 	if (nFirmware & 0x08)
@@ -942,45 +1014,84 @@ const char *BuildPanel (const char *pNetPanel)
 	const unsigned bHasAudio = BareAudioQueueFrames (&nFree, &nSize);
 	BareAudioStats (&nQueued, &nDropped, &nSinceWrite);
 
-	// The rate the emulator is *really* running at, against the rate it was
-	// asked for.  This is the number that answers "is it going too fast", and
-	// it is here because guessing at that question from a description is what
-	// cost a round.  Frames are counted by the video layer and
-	// divided by wall-clock microseconds, so a value of 100 % means the
-	// emulated machine is running at exactly its own nominal speed; 117 % is
-	// the 70 Hz-into-60 Hz mistake; 300 % means nothing is pacing at all.
+	const unsigned nWant = s_PaceWant != 0 ? s_PaceWant : s_PaceBudgetHz;
+	const char *pNet = (pNetPanel != nullptr) ? pNetPanel : "";
+	// In compact modes (1 & 2, designed to fit 640x480 = 79 chars), always keep
+	// the network/IP field when networking is active ("  net ...", "  net DHCP...",
+	// "  net 192.168.x.x"), and omit "  net off" to save 9 columns.
+	const char *pNetCompact = (strcmp (pNet, "  net off") == 0) ? "" : pNet;
+
+	// Mode 1: Basic (fits 640x480 comfortably, ~52-68 chars).
+	if (nMode == 1u)
+	{
+		char PaceShort[28] = "";
+		if (BareCorePaused ())
+		{
+			snprintf (PaceShort, sizeof PaceShort, "  PAUSED");
+		}
+		else if (s_PaceRateKnown && nWant != 0 && s_PaceMicrosPublished != 0)
+		{
+			snprintf (PaceShort, sizeof PaceShort, "  pace %u/%u",
+				  s_PacePresented, nWant);
+		}
+		else if (s_PacePresented != 0)
+		{
+			snprintf (PaceShort, sizeof PaceShort, "  pace %u Hz",
+				  s_PacePresented);
+		}
+
+		snprintf (Panel, sizeof Panel, "%s  %u MHz  %uC%s%s%s",
+			  BareSysInfoBoardName (), nArmMHz, nCelsius,
+			  pThrottle, PaceShort, pNetCompact);
+		return Panel;
+	}
+
+	// Mode 2: Perf + Audio + Net (fits 640x480, ~66-78 chars even with full IPv4).
+	if (nMode == 2u)
+	{
+		char GovShort[24];
+		if (BareCorePaused ())
+		{
+			snprintf (GovShort, sizeof GovShort, "PAUSED");
+		}
+		else
+		{
+			const char *pFullGov = BareSysInfoGovernorState ();
+			const char *pOver = strstr (pFullGov, " over");
+			size_t nLen = pOver != nullptr
+				? static_cast<size_t> (pOver - pFullGov)
+				: strlen (pFullGov);
+			if (nLen >= sizeof GovShort)
+			{
+				nLen = sizeof GovShort - 1u;
+			}
+			memcpy (GovShort, pFullGov, nLen);
+			GovShort[nLen] = '\0';
+		}
+
+		if (bHasAudio)
+		{
+			snprintf (Panel, sizeof Panel,
+				  "%s w%u%% bd%u dup%u fr %uus %s %u/%u d%u%s",
+				  GovShort, s_PaceWaited, s_PaceBounds, s_PaceDuped,
+				  s_PaceCallMicros, BareAudioDeviceName (),
+				  nFree, nSize, s_PaceDropped, pNetCompact);
+		}
+		else
+		{
+			snprintf (Panel, sizeof Panel,
+				  "%s w%u%% bd%u dup%u fr %uus no audio%s",
+				  GovShort, s_PaceWaited, s_PaceBounds, s_PaceDuped,
+				  s_PaceCallMicros, pNetCompact);
+		}
+		return Panel;
+	}
+
+	// Mode 3: Full single-line diagnostic (for 1280x720+).
 	char Pace[40] = "";
 	{
-		const unsigned nWant = s_PaceWant != 0 ? s_PaceWant : s_PaceBudgetHz;
-
 		if (s_PaceRateKnown && nWant != 0 && s_PaceMicrosPublished != 0)
 		{
-			// Deliberately "presented/wanted", not "presented/budget": a
-			// 70 Hz mode that is only managing 50 frames shows 50/70, which
-			// is the truth, and not 50/60, which would read as "fine".
-			// "pace 70/70 dup 0" is a machine running at its own rate.
-			// "pace 51/70 dup 34" is one that is only *drawing* 51
-			// pictures a second and telling us to repeat 34 more -
-			// which is judder, and reads on screen as a frame skip.
-			// Two different faults, two
-			// different fields; before .59 the panel could not tell
-			// them apart, which is why the round before this one
-			// chased the clock and the cycles.
-			//
-			// The percentage is the honest side of "pace": frames per second
-			// can look plausible while the loop is not waiting at all, because
-			// the pictures are produced inside the core.  0 % waiting is the
-			// signature of a machine running flat out (the .65f bug), and
-			// anything under ~25 % on a mode the host can handle is worth a
-			// second look.
-			// `bd` is the number this line has been missing for six rounds:
-			// how often the emulated machine advanced, next to how many
-			// pictures it produced.  On a machine that is metered by this
-			// loop the two agree to within a frame or two; when bd runs well
-			// above `pace`, the emulator is advancing faster than it draws
-			// and no wait in this loop can fix it.  The `+` still appears
-			// when the emulator reached a boundary the loop did not ask for,
-			// but it now means that and only that (see bare_thread.cpp).
 			snprintf (Pace, sizeof Pace, "  pace %u/%u w%u%% bd%u dup %u%s",
 				  s_PacePresented, nWant,
 				  s_PaceWaited,
@@ -990,72 +1101,22 @@ const char *BuildPanel (const char *pNetPanel)
 		}
 		else if (s_PacePresented != 0)
 		{
-			// No denominator yet: the core has not said what the mode
-			// refreshes at, so there is nothing to compare against and any
-			// number put there would be the code talking about itself.
 			snprintf (Pace, sizeof Pace, "  pace %u Hz", s_PacePresented);
 		}
 	}
 
-	// A paused machine says so in the governor field, which is the one that has
-	// room and the one nobody is reading while the machine is stopped.  Not a
-	// new field: the line has to keep fitting (see the width note below).
 	const char *pGovernor = BareCorePaused () ? "PAUSED"
 						 : BareSysInfoGovernorState ();
 
 	if (bHasAudio)
 	{
-		// ASCII only, and that is not cosmetic: Circle's built-in font has no
-		// glyph for most of Latin-1, which is why an earlier line with a
-		// middle dot arrived on the board as "Pi 4 ? arm".  Anything outside
-		// 0x20-0x7E here is a '?' waiting to happen.
-		// Audio counts are in hardware frames (a "frame" of the device
-		// is 384 samples for HDMI) and "drop" is in samples.  Naming the
-		// units exists because a bare count of drops looks alarming with no
-		// unit next to it: it is a rate, and saying so is the whole fix.
-		// Budget check, because this line has grown every round and nothing
-		// was measuring it.  Worst case, every field at its maximum, is now
-		//
-		//   "Pi 400  4 cores  1800 MHz  85C THROTTLED  L2/2 busy over65535"
-		//   "  pace 240/240 w100% bd240 dup 240 +  fr 1234us  HDMI 5292/5292  drop 44100"
-		//
-		// = 133 characters = 1064 px at 8 px per character (Circle's font), so it
-		// DOES NOT fit a 1024-wide mode any more: the right-hand fields - which
-		// are last - are clipped below 1088.  That is stated rather than
-		// discovered, and it is the price of `bd` (.65g): the field answers the
-		// question the line existed for, and the alternative is two lines, which
-		// means giving up a second row of the picture.  The typical line, with
-		// the panel at rest, is ~118 columns and fits 1024 - it is the worst
-		// case that is clipped, and the last field is `drop`.
-		//
-		// .65f: two changes, both prompted by what the panel could not show.
-		// `fr` now prints
-		// MICROSECONDS per retro_run() call instead of milliseconds: one
-		// millisecond of resolution could not tell 3 ms from 3.9, and 250 us
-		// from 1.4 ms looked identical - while "is the core producing one frame
-		// per call or six" is exactly the question those digits answer.  And
-		// `pace` gained `wNN%`, the fraction of the second this loop spent
-		// waiting for its own next frame; see s_PaceWaited.
-		//
-		// Width: the worst case used to be 118 columns; `fr 1234us` keeps the
-		// same length as `fr 33ms`, and ` w100%` adds five.  Both fit the 944 px
-		// the font gives in a 1024-wide mode, and the measurement is in
-		// README.md, "The status panel".
-		//
-		// Every word here has been paid for.  "4 cores" and the "arm" went in
-		// .59 (the core count is in the banner, the clock is the only number the
-		// line has); "temp" went when "fr" arrived; the "/s" on drop went because
-		// the field is a rate by construction and the column is not wide enough
-		// for a unit that is already implied.  The old line was 133 characters
-		// and did not fit 1024 - the kind of thing that only shows up on the
-		// board, hence the arithmetic written down.
 		snprintf (Panel, sizeof Panel,
 			  "%s  %u cores  %u MHz  %uC%s  %s%s  fr %uus  %s %u/%u  drop %u%s",
 			  BareSysInfoBoardName (), BareSysInfoCores (),
 			  nArmMHz, nCelsius, pThrottle, pGovernor, Pace,
 			  s_PaceCallMicros,
 			  BareAudioDeviceName (), nFree, nSize, s_PaceDropped,
-			  pNetPanel != nullptr ? pNetPanel : "");
+			  pNet);
 	}
 	else
 	{
@@ -1063,7 +1124,7 @@ const char *BuildPanel (const char *pNetPanel)
 			  "%s  %u cores  %u MHz  %uC%s  no audio  %s%s",
 			  BareSysInfoBoardName (), BareSysInfoCores (),
 			  nArmMHz, nCelsius, pThrottle, Pace,
-			  pNetPanel != nullptr ? pNetPanel : "");
+			  pNet);
 	}
 
 	return Panel;
@@ -1073,6 +1134,13 @@ const char *BuildPanel (const char *pNetPanel)
 
 CStdlibApp::TShutdownMode CKernel::Run (void)
 {
+	if (m_bRebootAfterSetup)
+	{
+		BareInputDeinit ();
+		BareAudioDeinit ();
+		return ShutdownReboot;
+	}
+
 	// From here on DOSBox owns the frame loop.  retro_run() runs one emulated
 	// frame and returns; the video and audio callbacks present its output.
 	// We call it in a loop and stop when the core asks to (E_Exit, or "exit"
@@ -1694,32 +1762,29 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 		// call is not free), and bare_video.cpp decides when it is *drawn*.
 		if (BareVideoFramesPresented () != 0)
 		{
-			// Turning the panel on with PetSis has to show it *now*, not at
-			// the next one-second boundary: the slot has no text stored yet,
-			// so the per-frame repaint would have nothing to paint until this
-			// loop filled it in.
-			static boolean bPanelWasVisible = FALSE;
-			const boolean bPanelVisible = BareVideoFooterVisible () != FALSE;
-			if (bPanelVisible != bPanelWasVisible)
+			// Cycling the panel with PetSis (0 -> 1 -> 2 -> 3 -> 0) redraws
+			// immediately on every mode transition so the user never waits
+			// for the next one-second tick.
+			static unsigned nLastPanelMode = 0u;
+			const unsigned nPanelMode = BareVideoFooterMode ();
+			if (nPanelMode != nLastPanelMode)
 			{
-				bPanelWasVisible = bPanelVisible;
-				if (bPanelVisible)
+				nLastPanelMode = nPanelMode;
+				if (nPanelMode != 0u)
 				{
 					nLastPanelMicros = BareMicros ();
 					BareSysInfoRefresh ();
-					BareVideoFooter (0, BuildPanel (NetPanelText ()));
+					BareVideoFooter (0, BuildPanel (nPanelMode, NetPanelText ()));
 				}
 			}
 
-			if (bPanelVisible
+			if (nPanelMode != 0u
 			    && (bNetJustCameUp || BareMicros () - nLastPanelMicros > 1000000))
 			{
 				nLastPanelMicros = BareMicros ();
 				BareSysInfoRefresh ();
 
-				// Cheap when the text has not changed; the slot only stores
-				// it.  The next present() paints it.
-				BareVideoFooter (0, BuildPanel (NetPanelText ()));
+				BareVideoFooter (0, BuildPanel (nPanelMode, NetPanelText ()));
 			}
 		}
 
@@ -1739,8 +1804,10 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 			const unsigned nBounds = BareThreadBoundariesSinceReport ();
 
 			// The emulator has the screen but is not painting it.  Take the
-			// display back: a frozen picture explains nothing.
+			// display back: a frozen picture explains nothing (forced past
+			// boot_log = off so a genuine stall is always visible).
 			BareVideoStatusEnable ();
+			m_bReportForced = TRUE;
 			Report ("STALL: core silent %llu ms, %u hand-backs",
 				nSinceCore / 1000, nHandBacks);
 			Report ("STALL: %llu calls, %llu frames, %llu dup, %u yields",
@@ -1752,6 +1819,7 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 				BareThreadEmulatorDriving () ? "yes" : "no",
 				nDrives,
 				nQueued, nDropped);
+			m_bReportForced = FALSE;
 		}
 	}
 
@@ -1766,6 +1834,18 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 	BareAudioDrain ();
 
 	BareCoreDeinit ();
+
+	if (BareCoreWantsSetup ())
+	{
+		// Entered from DOS via Ctrl+F1: run BM-DOS Setup while video and USB
+		// input are still live, then reboot cleanly (dosbox-core holds static
+		// state across the process and cannot safely be re-initialised twice).
+		BareSetupRun (BareSysInfoBoardName (), DOSBOX_SNAPSHOT, TRUE);
+
+		BareInputDeinit ();
+		BareAudioDeinit ();
+		return ShutdownReboot;
+	}
 
 	BareInputDeinit ();
 	BareAudioDeinit ();

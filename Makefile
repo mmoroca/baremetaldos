@@ -38,8 +38,8 @@
 # Version stamp.  Printed by "make check" and "make version" so that a support
 # conversation can start with "which snapshot are you running?" instead of
 # guessing.  Bump it whenever the build system changes.
-PROJECT_SNAPSHOT ?= 2026-11-28.96
-PROJECT_SNAPSHOT_DATE ?= 2026-11-28
+PROJECT_SNAPSHOT ?= 2026-11-29.98
+PROJECT_SNAPSHOT_DATE ?= 2026-11-29
 
 # Raspberry Pi model: 3, 4 or 5.  4 is the default because it is the sweet
 # spot for this emulator (AArch64, fast enough for the interpreter core).
@@ -576,6 +576,7 @@ APP_SRCS := \
 	src/platform/bare_freespace.cpp \
 	src/platform/bare_sysinfo.cpp \
 	src/platform/bare_dynarec.cpp \
+	src/platform/bare_setup.cpp \
 	src/dosbox-stub/midi_stub.cpp \
 	src/dosbox-stub/posix_stubs.cpp
 
@@ -1383,7 +1384,7 @@ check-dynarec-hook:
 	@DOSBOX_DIR="$(DOSBOX_DIR)" HOST_CXX="$(HOST_CXX)" \
 		sh scripts/hostcheck/check-dynarec-hook.sh
 
-.PHONY: check-logtee check-net check-sdlnet
+.PHONY: check-logtee check-net check-sdlnet check-setup
 check-logtee:
 	@sh scripts/hostcheck/setup.sh > /dev/null
 	@mkdir -p build
@@ -1410,12 +1411,19 @@ check-sdlnet:
 		scripts/hostcheck/sdlnet_test.cpp src/platform/bare_sdlnet.cpp
 	@./build/sdlnet_test
 
+check-setup:
+	@mkdir -p build
+	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror \
+		-I$(CURDIR)/src/platform \
+		-o build/setup_cfg_test scripts/hostcheck/setup_cfg_test.cpp
+	@./build/setup_cfg_test $(CURDIR)/sd
+
 .PHONY: check-host
 
 # Everything that can be checked without the ARM toolchain, in the order that
 # makes failure cheapest to read: the contract, then our kernel, then the
 # config parser.  This is the target to run before a cross build.
-check-host: check-platform check-kernel check-bootconf check-logtee check-net check-sdlnet check-scaling check-dynarec \
+check-host: check-platform check-kernel check-bootconf check-logtee check-net check-sdlnet check-setup check-scaling check-dynarec \
             check-coreopts check-status check-sf2reader check-resample check-storage \
             check-governor check-portorder check-dynarec-hook
 print-srcs:

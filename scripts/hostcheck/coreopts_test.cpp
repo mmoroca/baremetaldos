@@ -274,6 +274,7 @@ static void TestAgainstCore (int argc, char **argv)
 	// The core's identifier -> the key suffix this port answers, in that order.
 	static const struct { const char *pIdentifier; const char *pAnswered; } Map[] =
 	{
+		{ "CORE_OPT_OPTION_HANDLING",		"option_handling"	},
 		{ "CORE_OPT_CPU_CYCLES_MODE",		"cpu_cycles_mode"	},
 		{ "CORE_OPT_CPU_CYCLES",		"cpu_cycles"		},
 		{ "CORE_OPT_CPU_CYCLES_MULTIPLIER",	"cpu_cycles_multiplier"	},
@@ -321,6 +322,10 @@ static void TestAgainstCore (int argc, char **argv)
 static void TestFence (void)
 {
 	printf ("la valla\n");
+
+	const char *pOptHandling = bare_coreopts::Lookup ("dosbox_core_option_handling");
+	Expect (pOptHandling != nullptr && strcmp (pOptHandling, "disable") == 0,
+		"dosbox_core_option_handling is answered as \"disable\" so dosbox.conf wins");
 
 	const char *pIpx = bare_coreopts::Lookup ("dosbox_core_ipx");
 	Expect (pIpx != nullptr && strcmp (pIpx, "true") == 0,

@@ -69,6 +69,12 @@ void *retro_get_memory_data (unsigned id);
 size_t retro_get_memory_size (unsigned id);
 }
 
+// DOSBox-core's message catalogue (src/misc/messages.cpp, C++ linkage).
+// MSG_Add() skips keys that already exist, so replacing them before
+// retro_load_game() customises the blue welcome box and INTRO screens
+// without patching dosbox-core.
+void MSG_Replace (const char *pName, const char *pVal);
+
 static const char FromBare[] = "dosbox";
 
 // ---------------------------------------------------------------------------
@@ -83,10 +89,28 @@ TBareFrameHook *s_pFrameHook = nullptr;
 void *s_pFrameHookParam = nullptr;
 
 boolean s_bWantsExit = FALSE;
+boolean s_bWantsSetup = FALSE;
 
 // Ctrl+F9 asks for the shutdown, Alt+Pause stops the machine where it is.  Both
 // are read by the frame loop in kernel.cpp.
 boolean s_bPaused = FALSE;
+
+// Setup UI key queue (used during the boot F2/DEL prompt and while BM-DOS Setup
+// is open).  While s_bUIMode is TRUE, BareDeliverKey pushes events here instead
+// of forwarding them to DOSBox or triggering DOS hotkeys.
+struct TUIKeyEvent
+{
+	unsigned nRetroKey;
+	u8 ucMods;
+	boolean bDown;
+};
+
+constexpr unsigned UIKeyQueueCap = 32u;
+TUIKeyEvent s_UIKeyQueue[UIKeyQueueCap] = {};
+unsigned s_nUIKeyHead = 0;
+unsigned s_nUIKeyTail = 0;
+boolean s_bUIMode = FALSE;
+boolean s_bUICapsLock = FALSE;
 
 // Whether the core is allowed to be told about the game port yet, what it has
 // been told, and when.  See bare_portorder.h - the rule, the core code behind
@@ -359,6 +383,53 @@ static boolean IsAltDown (void)
 	return (s_KeyState[RETROK_LALT] || s_KeyState[RETROK_RALT]) ? TRUE : FALSE;
 }
 
+static u8 CurrentUIMods (void)
+{
+	u8 ucMods = 0;
+	if (s_KeyState[RETROK_LSHIFT] || s_KeyState[RETROK_RSHIFT])
+	{
+		ucMods |= BARE_UI_MOD_SHIFT;
+	}
+	if (IsCtrlDown ())
+	{
+		ucMods |= BARE_UI_MOD_CTRL;
+	}
+	if (s_KeyState[RETROK_LALT])
+	{
+		ucMods |= BARE_UI_MOD_ALT;
+	}
+	if (s_KeyState[RETROK_RALT])
+	{
+		ucMods |= BARE_UI_MOD_ALTGR;
+	}
+	if (s_bUICapsLock)
+	{
+		ucMods |= BARE_UI_MOD_CAPS;
+	}
+	return ucMods;
+}
+
+void BareInputSetUIMode (boolean bActive)
+{
+	s_bUIMode = bActive;
+	s_nUIKeyHead = 0;
+	s_nUIKeyTail = 0;
+}
+
+boolean BareInputPopUIKey (unsigned *pRetroKey, u8 *pMods, boolean *pDown)
+{
+	if (s_nUIKeyHead == s_nUIKeyTail)
+	{
+		return FALSE;
+	}
+	const TUIKeyEvent &Ev = s_UIKeyQueue[s_nUIKeyTail];
+	s_nUIKeyTail = (s_nUIKeyTail + 1u) % UIKeyQueueCap;
+	if (pRetroKey != nullptr) *pRetroKey = Ev.nRetroKey;
+	if (pMods != nullptr)     *pMods     = Ev.ucMods;
+	if (pDown != nullptr)     *pDown     = Ev.bDown;
+	return TRUE;
+}
+
 extern "C" boolean BareTakeScreenshotRequest (void)
 {
 	if (!s_bScreenshotPending)
@@ -401,6 +472,41 @@ extern "C" void BareDeliverKey (unsigned nRetroKey, boolean bDown)
 	s_nLastKey = nRetroKey;
 	s_bLastKeyDown = bDown;
 
+	if (nRetroKey == RETROK_CAPSLOCK && bDown)
+	{
+		s_bUICapsLock = s_bUICapsLock ? FALSE : TRUE;
+	}
+
+	if (s_bUIMode)
+	{
+		// Keep Ctrl+Alt+PetSis as an emergency hardware reboot even inside Setup.
+		if (nRetroKey == RETROK_SYSREQ && bDown && IsCtrlDown () && IsAltDown ())
+		{
+			reboot ();
+		}
+		const unsigned nNextHead = (s_nUIKeyHead + 1u) % UIKeyQueueCap;
+		if (nNextHead != s_nUIKeyTail)
+		{
+			s_UIKeyQueue[s_nUIKeyHead].nRetroKey = nRetroKey;
+			s_UIKeyQueue[s_nUIKeyHead].ucMods    = CurrentUIMods ();
+			s_UIKeyQueue[s_nUIKeyHead].bDown     = bDown;
+			s_nUIKeyHead = nNextHead;
+		}
+		return;
+	}
+
+	// Ctrl+F1: stop DOSBox cleanly and open BM-DOS Setup.
+	if (nRetroKey == RETROK_F1 && bDown && IsCtrlDown () && !IsAltDown ())
+	{
+		CLogger::Get ()->Write (FromBare, LogNotice,
+					"Ctrl+F1: stopping DOSBox to open BM-DOS Setup");
+		BareVideoFooterSetVisible (TRUE);
+		BareVideoFooter (0, "Ctrl+F1: stopping DOSBox to open BM-DOS Setup...");
+		s_bWantsSetup = TRUE;
+		s_bWantsExit = TRUE;
+		return;
+	}
+
 	// Ctrl+Alt+Del's rebooting did not work, and the reason is worth writing
 	// down: delivering the three-key sequence to the guest is correct, but by
 	// the time it is delivered DOSBox has consumed the Ctrl and Alt presses
@@ -421,10 +527,15 @@ extern "C" void BareDeliverKey (unsigned nRetroKey, boolean bDown)
 	//
 	// Note the order: Ctrl+Alt+PetSis (the reboot) is checked below, so that
 	// combination does not also toggle the panel on its way past.
+	// PetSis (Print Screen): cycle status panel across 4 states:
+	//   1 = Basic (fits 640x480), 2 = Perf+Audio (fits 640x480),
+	//   3 = Full (1280x720+),     0 = Hidden.
+	// Note the order: Ctrl+Alt+PetSis (the reboot) is checked below, so that
+	// combination does not also cycle the panel on its way past.
 	if (nRetroKey == RETROK_SYSREQ && bDown && !IsCtrlDown () && !IsAltDown ())
 	{
-		const boolean bNewState = BareVideoFooterVisible () ? FALSE : TRUE;
-		BareVideoFooterSetVisible (bNewState);
+		const unsigned nNext = (BareVideoFooterMode () + 1u) % 4u;
+		BareVideoFooterSetMode (nNext);
 	}
 
 	// Ctrl+F9: shut the machine down safely.
@@ -969,6 +1080,101 @@ boolean BareCoreInit (void)
 	return TRUE;
 }
 
+static void InstallBMDOSText (void)
+{
+	// Blue startup box (SHELL_STARTUP_BEGIN / END): exact 68 inner columns
+	// between vertical borders (\xBA ... \xBA), matching upstream shell.cpp.
+	MSG_Replace ("SHELL_STARTUP_BEGIN",
+		"\033[44;1m\xC9\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBB\n"
+		"\xBA \033[32mWelcome to BM-DOS!\033[37m                                                 \xBA\n"
+		"\xBA Bare metal dosbox-core for Raspberry Pi                            \xBA\n"
+		"\xBA                                                                    \xBA\n"
+		"\xBA For a short introduction for new users type: \033[33mINTRO\033[37m                 \xBA\n"
+		"\xBA For supported shell commands type: \033[33mHELP\033[37m                            \xBA\n"
+		"\xBA                                                                    \xBA\n"
+		"\xBA Press \033[33mCtrl+F1\033[37m for Setup, \033[33mPetSis\033[37m for status, \033[33mCtrl+F9\033[37m to shut down.  \xBA\n"
+		"\xBA                                                                    \xBA\n");
+
+	MSG_Replace ("SHELL_STARTUP_END",
+		"\xBA \033[32mHAVE FUN!\033[37m                                                          \xBA\n"
+		"\xBA \033[32mThe DOSBox Team \033[33mhttp://www.dosbox.com\033[37m                              \xBA\n"
+		"\xBA \033[32mBM-DOS \033[33m@mmoroca 2026\033[37m                                               \xBA\n"
+		"\xC8\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBC\033[0m\n");
+
+	MSG_Replace ("PROGRAM_INTRO",
+		"\033[2J\033[32;1mWelcome to BM-DOS\033[0m, bare metal DOSBox-core for Raspberry Pi.\n"
+		"BM-DOS boots straight into a classic MS-DOS shell with sound,\n"
+		"graphics, USB input, MIDI SoundFont and IPX networking.\n"
+		"\n"
+		"For information about mounting drives type \033[34;1mintro mount\033[0m\n"
+		"For information about CD/floppy images type \033[34;1mintro cdrom\033[0m\n"
+		"For information about special keys type \033[34;1mintro special\033[0m\n"
+		"For more information about DOSBox, go to \033[34;1mhttp://www.dosbox.com/wiki\033[0m\n"
+		"\n"
+		"\033[31;1mDOSBox will stop/exit without a warning if an error occurred!\033[0m\n"
+		"\n\n");
+
+	MSG_Replace ("PROGRAM_INTRO_MOUNT_START",
+		"\033[32;1mMounting folders from the SD card in BM-DOS:\033[0m\n"
+		"At boot, /dos on your SD card is already mounted as \033[34;1mC:\033[0m.\n"
+		"To mount another folder on the SD card, use /path or SD:/path:\n"
+		"\n");
+
+	// Exact 70 inner columns matching upstream PROGRAM_INTRO_MOUNT_OTHER.
+	MSG_Replace ("PROGRAM_INTRO_MOUNT_OTHER",
+		"\033[44;1m\xC9\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBB\n"
+		"\xBA \033[32mmount d /games\033[37m  or  \033[32mmount d SD:/games\033[37m  mounts that SD folder as D:   \xBA\n"
+		"\xBA                                                                      \xBA\n"
+		"\xBA \033[32m/games\033[37m is an example. Replace it with any directory on the SD card.  \xBA\n"
+		"\xC8\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBC\033[0m\n");
+
+	MSG_Replace ("PROGRAM_INTRO_CDROM",
+		"\033[2J\033[32;1mHow to mount CD-ROM and floppy images in BM-DOS:\033[0m\n"
+		"There is no physical CD-ROM drive on bare metal Raspberry Pi.\n"
+		"Mount ISO/CUE/IMG files or folders directly from the SD card.\n"
+		"\n"
+		"\033[33mCD-ROM image\033[0m (.ISO, or mount the .CUE for .CUE/.BIN pairs):\n"
+		"\033[34;1mimgmount d /ISO/GAME.ISO -t iso\033[0m   or   \033[34;1mimgmount d SD:/ISO/GAME.ISO -t iso\033[0m\n"
+		"\033[34;1mimgmount d /ISO/GAME.CUE -t iso\033[0m\n"
+		"\n"
+		"\033[33mFloppy image\033[0m (.IMG):\n"
+		"\033[34;1mimgmount a /IMG/DISK.IMG -t floppy\033[0m\n"
+		"\n"
+		"\033[33mSD folder as a virtual CD-ROM\033[0m (installs MSCDEX, read-only):\n"
+		"\033[34;1mmount d /CD/GAME -t cdrom\033[0m   (add \033[34;1m-label CDLABEL\033[0m if required)\n"
+		"\n"
+		"\033[33mUnmount\033[0m a mounted image drive:\n"
+		"\033[34;1mimgmount -u d\033[0m\n"
+		"\n"
+		"Paths are relative to the root of the SD card (\033[32m/...\033[0m or \033[32mSD:/...\033[0m).\n");
+
+	MSG_Replace ("PROGRAM_INTRO_SPECIAL",
+		"\033[2J\033[32;1mSpecial keys in BM-DOS:\033[0m\n"
+		"These hotkeys are active on bare metal Raspberry Pi.\n"
+		"\n"
+		"\033[33;1mCTRL-F1\033[0m         : Open BM-DOS Setup utility (or press F2/DEL at boot).\n"
+		"\033[33;1mPetSis (PrtSc)\033[0m  : Cycle status panel (Basic / Perf+Audio / Full / Off).\n"
+		"\033[33;1mCTRL-ALT-PetSis\033[0m : Reboot the Raspberry Pi.\n"
+		"\033[33;1mCTRL-F9\033[0m         : Stop DOSBox and flush open buffers to SD (safe off).\n"
+		"\033[33;1mALT-PAUSE\033[0m       : Pause / Resume emulation.\n"
+		"\033[33;1mCTRL-F5\033[0m         : Save a screenshot to /DOSBOX/SHOTnnnn.BMP.\n"
+		"\033[33;1mCTRL-F11\033[0m        : Decrease emulated CPU cycles (-2000).\n"
+		"\033[33;1mCTRL-F12\033[0m        : Increase emulated CPU cycles (+2000).\n"
+		"\033[33;1mCTRL-F4\033[0m         : Update drive cache / swap mounted disk image.\n"
+		"\033[33;1mCTRL-ALT-DEL\033[0m    : Send soft reset to the emulated DOS BIOS.\n"
+		"\n"
+		"Tip: use \033[33;1mCTRL-F9\033[0m (or \033[34;1mEXIT\033[0m) after saving games so all open files are\n"
+		"flushed to the SD card before cutting power.\n");
+}
+
 boolean BareCoreLoadGame (const char *pImagePath)
 {
 	retro_game_info game {};
@@ -1006,6 +1212,8 @@ boolean BareCoreLoadGame (const char *pImagePath)
 		       "libretro.h changed RETRO_DEVICE_NONE");
 	static_assert (RETRO_DEVICE_JOYPAD == bare_portorder::DeviceGamepad,
 		       "libretro.h changed RETRO_DEVICE_JOYPAD");
+
+	InstallBMDOSText ();
 
 	BareVideoStatusPrint ("core: entering retro_load_game");
 
@@ -1095,6 +1303,11 @@ boolean BareCorePaused (void)
 boolean BareCoreWantsExit (void)
 {
 	return s_bWantsExit || BareThreadAborted () ? TRUE : FALSE;
+}
+
+boolean BareCoreWantsSetup (void)
+{
+	return s_bWantsSetup;
 }
 
 // Adapter between the two shapes of the same idea: bare_thread.cpp says "the

@@ -21,6 +21,7 @@ compila para la Pi 3, la familia Pi 4 (incluidas la 400 y la CM4) y la Pi 5.
 - [Entorno de compilación](#entorno-de-compilación)
 - [Compilar desde cero](#compilar-desde-cero)
 - [Ponerlo en una tarjeta](#ponerlo-en-una-tarjeta)
+- [Utilidad BM-DOS Setup](#utilidad-bm-dos-setup)
 - [Configuración: `boot.conf`](#configuración-bootconf)
 - [Configuración: `cmdline.txt`](#configuración-cmdlinetxt)
 - [Configuración: `config.txt` y `dosbox.conf`](#configuración-configtxt-y-dosboxconf)
@@ -61,6 +62,7 @@ Lo que funciona hoy:
 | Panel de estado, capturas de pantalla, apagado seguro | funciona |
 | MIDI con SoundFont (`.sf2`) sobre MPU-401 | funciona |
 | Red Ethernet y Wi-Fi (DHCP / IP fija) e IPX sobre UDP | funciona |
+| Utilidad de configuración estilo BIOS (`F2`/`DEL` al arrancar, `Ctrl+F1` en DOS) | funciona |
 | MT-32 / MT-32 ROM | no implementado (no hay emulación de MT-32 sin sistema operativo) |
 | Imágenes de CD y de disquete en la tarjeta (`IMGMOUNT`) | funciona |
 | Unidad de CD-ROM física, módem telefónico | no implementado |
@@ -317,6 +319,38 @@ Para nada de eso hace falta un anfitrión Linux, ni el toolchain, ni los scripts
 máquina Linux sólo se necesita para compilar el núcleo y para escribir una tarjeta
 la primera vez.
 
+## Utilidad BM-DOS Setup
+
+No hace falta un PC para configurar BM-DOS. Pulsa **`F2`** o **`DEL`** durante
+el mensaje de arranque (`Press F2 or DEL to enter Setup...`), o pulsa
+**`Ctrl+F1`** desde dentro de DOS, para abrir la utilidad integrada **BM-DOS
+Setup Utility** (pantalla azul y gris al estilo de las BIOS AMI clásicas).
+
+Escala limpiamente en todas las resoluciones soportadas (1:1 en `640x480` y
+escalada hasta `1920x1080`) y agrupa los ajustes habituales en seis pestañas:
+
+* **System:** Resolución de pantalla (actualiza a la vez `boot.conf` y
+  `cmdline.txt`), Disable Overscan (`config.txt`), Boot Log (`off`/`quiet`/`auto`),
+  Distribución de teclado (actualiza `cmdline.txt` y `KEYB` en `[autoexec]`),
+  techo de reloj ARM y límite térmico del SoC (`65`–`78` °C).
+* **Hardware:** CPU Core (`dynamic`/`auto`/`normal`), CPU Cycles (`6000`–`60000`),
+  salto de ciclos (`Ctrl+F11`/`Ctrl+F12`), memoria RAM (`4`–`64` MB), XMS, EMS y UMB.
+* **Video/Audio:** Tarjeta de vídeo (`svga_s3`, `vgaonly`, `ega`, `cga`, `tandy`,
+  `hercules`, `vesa_nolfb`, `vesa_oldvbe`), Joystick (`none`/`auto`/`2axis`/`4axis`),
+  Sound Blaster (con puerto/IRQ/DMA en solo lectura), PC Speaker, Gravis
+  Ultrasound (con puerto/IRQ/DMA en solo lectura), Tandy Sound y selector
+  automático de SoundFonts `.sf2` en `/dosbox/system/soundfonts/`.
+* **Network:** DHCP / IP fija / Off, Ethernet vs Wi-Fi (`country`, `SSID` y `PSK`
+  en `/wpa_supplicant.conf`, o renombrado a `.disabled` al volver a Ethernet para
+  conservar tus credenciales) y túnel IPX.
+* **Autoexec:** interruptor `Run C:\AUTOEXEC.BAT` y editor de líneas de
+  `[autoexec]` (añadir, editar, borrar y reordenar comandos).
+* **Save & Exit:** **F10** guarda sólo los ficheros modificados de forma no
+  destructiva (respetando comentarios y claves avanzadas), vacía la tarjeta SD y
+  reinicia; **F9** carga valores optimizados para la placa detectada (Pi 3,
+  Pi 4/400 o Pi 5) conservando tu red, Wi-Fi, teclado y autoexec; **ESC** sale
+  sin guardar.
+
 ## Configuración: `boot.conf`
 
 `/boot.conf`, en la primera partición de la tarjeta, guarda los ajustes que
@@ -367,27 +401,26 @@ un valor no soportado no puede dejar una pantalla negra.
 > por lo que sigue teniendo sentido editarla aquí y relanzar
 > `scripts/update-sd.sh`; para una tarjeta que ya existe, el que manda es `cmdline.txt`.
 
-> **Nota sobre el ancho del panel de estado.** Con el campo `net <IP>` al final, el
-> panel ocupa unos 134 caracteres en uso típico y hasta ~150 en el peor caso
-> (~1200 px a 8 px por carácter). En modos más estrechos (`640x480`, `800x600`,
-> `1024x768`) se recortan los campos de la derecha (`drop`, `net`). Usa `1280x720`
-> o más para ver la línea entera.
+> **Nota sobre el ancho del panel de estado.** Pulsa **`PetSis`** para rotar
+> entre 4 vistas: **Básico** (~54 caracteres, cabe en `640x480`),
+> **Rendimiento + Audio** (~66–78 caracteres, cabe en `640x480`), **Completo**
+> (~134–150 caracteres, para `1280x720`+) y **Oculto**. Las dos vistas compactas
+> muestran siempre `net <IP>` al final cuando la red está activa, así que la IP
+> es visible incluso a `640x480`.
 
 ### `boot_log = auto | quiet | off`
 
-Controla cuánto del arranque se pinta **en pantalla** una vez el port toma el
-framebuffer:
+Controla el registro de arranque en pantalla y en `log_file` (el recuadro de
+bienvenida de BM-DOS aparece siempre al arrancar):
 
-* **`off`** (por defecto en `sd/boot.conf`): nada en absoluto; lo primero que
-  aparece en pantalla es DOS. Los fallos de arranque siguen imprimiéndose para que
-  un error nunca parezca una placa muerta.
-* **`quiet`**: la cabecera de versión y el progreso del port, ocultando las ~40
-  líneas de configuración que emite DOSBox-core.
-* **`auto`**: todo (cabecera, progreso del port y log del core). Útil para
-  diagnosticar un problema.
-
-`boot_log` afecta **sólo a la pantalla**. Escribir el log en la tarjeta SD se
-controla aparte con `log_file`.
+* **`off`** (por defecto en `sd/boot.conf`): arranque limpio — sólo el recuadro
+  de bienvenida, sin líneas de progreso en pantalla y **sin escribir fichero de
+  log en la tarjeta SD**. Los fallos de arranque siguen mostrándose para que un
+  error nunca parezca una placa muerta.
+* **`quiet`**: recuadro de bienvenida, progreso del port y `log_file` en SD,
+  ocultando las ~40 líneas de configuración que emite DOSBox-core.
+* **`auto`**: todo (progreso del port, log del core y `log_file` en SD). Útil
+  para diagnosticar un problema.
 
 ### `log_file = off | RUTA`
 
@@ -395,11 +428,10 @@ Vuelca el log completo de Circle (port, red, WLAN, audio y mensajes del core) a 
 fichero en la tarjeta SD, sobrescrito en cada arranque, con búfer (4 KB / 2 s) para
 no frenar la emulación y vaciado al apagar limpiamente.
 
-* **`off`** (por defecto en `sd/boot.conf`): no se abre ni se escribe ningún
-  fichero de log en la SD durante el uso normal.
-* **`SD:/dosbox.log`** (o cualquier ruta en `SD:`): activa el registro de
-  diagnóstico sin necesidad de cable USB-TTL. (Si falta `boot.conf` en la tarjeta,
-  el valor por defecto compilado es `SD:/dosbox.log`.)
+* Activo cuando `boot_log` es `quiet` o `auto` (`sd/boot.conf` incluye
+  `log_file = SD:/dosbox.log`, que permanece inactivo mientras `boot_log = off`).
+* Pon `log_file = off` si quieres ver `boot_log` en pantalla sin escribir ningún
+  fichero en la tarjeta SD.
 
 ### `net = dhcp | off`, `ip`, `netmask`, `gateway`
 
@@ -436,11 +468,13 @@ el rango práctico es `14000` a `20000` (por ejemplo `14000` para DOOM en red IP
 
 Cómo cambiar los ciclos:
 
+- **En BM-DOS Setup:** pulsa **`F2`/`DEL`** al arrancar (o **`Ctrl+F1`** en DOS)
+  y ajusta **Hardware → CPU Cycles** (`6000`–`60000`), luego pulsa **F10**.
 - **En marcha:** **Ctrl+F11 / Ctrl+F12** mueven los ciclos en pasos de `cycleup` /
   `cycledown` (`2000` con el fichero que se entrega).
-- **En el prompt de DOS o de forma permanente por tarjeta:** ejecuta
-  `config -set cycles=fixed 14000` en `C:\>`, o añade esa línea a la sección
-  `[autoexec]` de `/dosbox/dosbox.conf`.
+- **En `/dosbox/dosbox.conf`:** edita `[cpu] cycles=fixed N` directamente (el
+  core lo respeta al arrancar gracias a `dosbox_core_option_handling = "disable"`
+  en `src/platform/bare_coreopts.h`), o ejecuta `config -set cycles=fixed N` en `C:\>`.
 
 Ciclos objetivo según la CPU emulada:
 
@@ -460,18 +494,11 @@ Ciclos objetivo según la CPU emulada:
 | Pentium | 120 | 74000 |
 
 Cómo usarla: elige la máquina que espera el juego, ajusta en marcha con
-Ctrl+F11/F12 hasta el valor que *vaya bien* y, si lo quieres fijo, pon
-`config -set cycles=fixed N` en `[autoexec]`. Si el panel marca `pace` muy por
-debajo de lo que refresca el modo (`W`), se le está pidiendo a la máquina emulada
-más de lo que el anfitrión puede dar, y la respuesta es **menos ciclos o un
-`display` más pequeño**, en ese orden.
-
-> **Por qué `[cpu] cycles=` en `dosbox.conf` se sobrescribe al arrancar.** Durante
-> `start_dosbox()`, dosbox-core ejecuta una segunda pasada de `check_variables()`
-> que recalcula `cpu/cycles` desde su tabla de opciones libretro, a la que este
-> port responde `24000` (`src/platform/bare_coreopts.h`). Un `config -set`
-> ejecutado después (en el prompt o dentro de `[autoexec]`) el core lo trata como
-> autoritativo y sí se mantiene.
+Ctrl+F11/F12 hasta el valor que *vaya bien* y guárdalo en **BM-DOS Setup** o en
+`[cpu] cycles=fixed N` de `/dosbox/dosbox.conf`. Si el panel marca `pace` muy
+por debajo de lo que refresca el modo (`W`), se le está pidiendo a la máquina
+emulada más de lo que el anfitrión puede dar, y la respuesta es **menos ciclos o
+un `display` más pequeño**, en ese orden.
 
 ### `mode = auto | performance | powersave`
 
@@ -842,7 +869,9 @@ ficheros grandes parece rápido y cien ficheros de 4 KB no.
 
 | Tecla | Qué hace |
 |---|---|
-| `PetSis` | mostrar / ocultar el panel de estado |
+| `F2` / `DEL` *(al arrancar)* | abrir la utilidad BM-DOS Setup |
+| `Ctrl+F1` *(en DOS)* | detener DOSBox y abrir BM-DOS Setup |
+| `PetSis` | rotar panel de estado (Básico / Rend.+Audio / Completo / Oculto) |
 | `Ctrl+Alt+PetSis` | reiniciar la placa |
 | `Ctrl+F9` | apagar de forma segura; después se puede cortar la corriente |
 | `Alt+Pause` | pausar / reanudar la máquina emulada |
@@ -1030,12 +1059,11 @@ superior; ver [Entorno de compilación](#entorno-de-compilación). `make version
 qué compilador está usando el build.
 
 **Un juego va demasiado lento.** Ajusta la velocidad de la CPU emulada en marcha
-con **Ctrl+F11 / Ctrl+F12**, o fíjala de forma permanente añadiendo
-`config -set cycles=fixed 14000` (por ejemplo en una Pi 3) a `[autoexec]` en
-`/dosbox/dosbox.conf` - editar sólo `[cpu] cycles=` no se mantiene porque
-dosbox-core lo sobrescribe desde sus opciones del core al arrancar. Si aun así
-faltan frames, baja `display` (y `width=`/`height=` en `cmdline.txt`), por ejemplo
-a `640x480`.
+con **Ctrl+F11 / Ctrl+F12**, o fíjala de forma permanente en **BM-DOS Setup**
+(`F2`/`DEL` al arrancar o `Ctrl+F1` en DOS → **Hardware → CPU Cycles**) o en
+`[cpu] cycles=fixed N` de `/dosbox/dosbox.conf` (por ejemplo `14000`–`20000` en
+una Pi 3). Si aun así faltan frames, baja **System → Display Resolution** (por
+ejemplo `640x480`).
 
 **La imagen no llena la pantalla.** Es la relación de aspecto respetándose. Un modo
 320x200 es 4:3 en el hardware original, y estirarlo a 16:9 está mal. Usa

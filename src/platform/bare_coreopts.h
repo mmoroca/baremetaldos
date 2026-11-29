@@ -232,6 +232,11 @@ struct TVariable
 
 constexpr TVariable VARIABLES[] =
 {
+	// Let /dosbox/dosbox.conf win over libretro core option defaults whenever
+	// a key is present in the .conf file (libretro.cpp:246-250, setup.cpp:658,
+	// libretro_core_options.cpp:205-248).  Keys absent from dosbox.conf still
+	// fall back to the entries below or the core's own defaults.
+	{ "option_handling",		"disable" },
 	{ "cpu_cycles_mode",		"fixed" },
 	{ "cpu_cycles",			"2" },
 	{ "cpu_cycles_multiplier",	"10000" },
@@ -240,7 +245,8 @@ constexpr TVariable VARIABLES[] =
 	{ "vga_hz",			"0" },   // off: the core uses each mode's own rate
 	// IPX over UDP tunneling (C_IPX=1).  CoreOptionValue(bool)::toString()
 	// produces "true"/"false" (CoreOptionValue.h:153); without this entry
-	// libretro.cpp:875 overwrites [ipx] ipx= in dosbox.conf with "false".
+	// libretro.cpp:875 overwrites [ipx] ipx= in dosbox.conf with "false" if
+	// [ipx] is omitted.
 	{ "ipx",			"true" },
 };
 

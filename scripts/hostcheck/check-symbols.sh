@@ -82,6 +82,7 @@ BareCorePaused
 BareCoreRunFrame
 BareCoreSetFrameHook
 BareCoreWantsExit
+BareCoreWantsSetup
 BareDeliverKey
 BareInputCoreCallbackInstalled
 BareInputDeinit
@@ -89,8 +90,11 @@ BareInputInit
 BareInputKeyEvents
 BareInputLastKey
 BareInputPoll
+BareInputPopUIKey
+BareInputSetUIMode
 BarePushKey
 BarePushMouse
+BareSetupRun
 BareTakeScreenshotRequest
 BareThreadEmulatorDriving
 BareThreadEmulatorYields

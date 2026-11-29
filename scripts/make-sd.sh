@@ -262,13 +262,13 @@ BM-DOS - tarjeta SD
 
 Arranque: el emulador entra directamente en DOS y ejecuta el [autoexec] de
 /dosbox/dosbox.conf.  Si quieres arrancar un juego automaticamente, descomenta
-las lineas "cd" y "*.EXE" al final de ese fichero.  Por defecto boot_log=off y
-log_file=off en /boot.conf; para diagnosticar un problema, pon boot_log=auto y
-log_file=SD:/dosbox.log.
+las lineas "cd" y "*.EXE" al final de ese fichero.  Por defecto boot_log=off en
+/boot.conf (sin logs en pantalla ni en la SD); para diagnosticar un problema,
+pon boot_log=auto (activara tambien /dosbox.log).
 
 Teclas utiles:
   Ctrl+F9            Apagado seguro (vacia la tarjeta antes de cortar corriente).
-  PetSis             Mostrar / ocultar el panel de estado (CPU, fps, IP, audio).
+  PetSis             Rotar panel de estado (Basico / Rend.+Audio / Completo / Off).
   Ctrl+F11/Ctrl+F12  Bajar / subir ciclos emulados (pasos de 2000).
   Ctrl+F5            Captura de pantalla en /dosbox/SHOTnnnn.BMP.
   Alt+Pause          Pausar / reanudar la emulacion.

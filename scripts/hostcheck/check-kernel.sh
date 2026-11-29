@@ -64,7 +64,7 @@ trap 'rm -f "$OBJ"' EXIT
 # wants the files that include circle-stdlib and the libretro API).  bare_video
 # is neither - it only needs Circle headers - and fell between the two.
 for f in main.cpp kernel.cpp platform/bare_video.cpp platform/bare_libretro.cpp \
-         platform/bare_thread.cpp; do
+         platform/bare_thread.cpp platform/bare_setup.cpp; do
 	# -Werror is on purpose, and it is safe because this is the HOST check: it
 	# never builds the image.  Without it the loop below printed the warning,
 	# exited 0 and then announced "(no warnings)" - which is how .68 shipped a

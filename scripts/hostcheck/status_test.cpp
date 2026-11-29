@@ -524,6 +524,55 @@ int main (void)
 		Check (bMixExact, "MixRow SWAR es bit a bit identico al mezclado escalar en 0..256");
 	}
 
+	// --- .97: explicit header box + boot_log=off muting + 4-mode footer -----
+	{
+		SetMode (640, 480);
+		s_bStatusEnabled = true;
+		BareVideoStatusSetMuted (TRUE);
+		BareVideoStatusReset ();
+		BareVideoStatusSetHeader ("BM-DOS 2026-11-29.97 - DOSBox on baremetal Raspberry Pi",
+					  "by @mmoroca & arena.ai 2026");
+
+		const unsigned nHeaderBefore = HeaderHash ();
+		Check (BandHasInk (0) && BandHasInk (1) && BandHasInk (2) && BandHasInk (3),
+		       "SetHeader pinta el recuadro de bienvenida aunque este silenciado");
+		Check (BandIsBlank (4), "tras SetHeader no hay texto debajo del recuadro");
+
+		// Direct debug calls (like bare_libretro/bare_thread) must be silenced.
+		BareVideoStatusPrint ("core: entering retro_load_game");
+		BareVideoStatusPrint ("core: switchThread timeout, no report");
+		Check (HeaderHash () == nHeaderBefore,
+		       "boot_log=off: llamadas directas a StatusPrint no alteran el recuadro");
+		Check (BandIsBlank (4) && BandIsBlank (5),
+		       "boot_log=off: llamadas directas a StatusPrint no pintan debajo");
+
+		// Forced error lines must still appear below the intact header box.
+		BareVideoStatusPrintForced ("STALL: forced error line");
+		Check (HeaderHash () == nHeaderBefore,
+		       "StatusPrintForced respeta el recuadro intacto");
+		Check (BandHasInk (4),
+		       "StatusPrintForced si pinta bajo el recuadro aunque este silenciado");
+
+		BareVideoStatusSetMuted (FALSE);
+
+		// 4-mode PetSis footer cycle: 0 -> 1 -> 2 -> 3 -> 0.
+		BareVideoFooterSetMode (0u);
+		Check (!BareVideoFooterVisible () && BareVideoFooterMode () == 0u,
+		       "footer modo 0 = oculto");
+		BareVideoFooterSetMode (1u);
+		Check (BareVideoFooterVisible () && BareVideoFooterMode () == 1u,
+		       "footer modo 1 = basico visible");
+		BareVideoFooterSetMode (2u);
+		Check (BareVideoFooterVisible () && BareVideoFooterMode () == 2u,
+		       "footer modo 2 = perf+audio visible");
+		BareVideoFooterSetMode (3u);
+		Check (BareVideoFooterVisible () && BareVideoFooterMode () == 3u,
+		       "footer modo 3 = completo visible");
+		BareVideoFooterSetMode (4u);
+		Check (!BareVideoFooterVisible () && BareVideoFooterMode () == 0u,
+		       "footer modo fuera de rango vuelve a 0 (oculto)");
+	}
+
 	BareVideoDeinit ();
 
 	std::printf ("\n%s (%u fallos)\n", s_nFails == 0 ? "TODO BIEN" : "HAY FALLOS", s_nFails);

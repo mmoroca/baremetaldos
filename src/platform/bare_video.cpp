@@ -234,6 +234,8 @@ char     s_ScrollLines[STATUS_MAX_LINES][STATUS_LINE_CHARS];
 // over the picture is something you turn on when you want it.  The PetSis key
 // toggles it (see bare_libretro.cpp for the key, kernel.cpp for the drawing).
 boolean s_bFooterVisible = FALSE;
+unsigned s_nFooterMode = 0;	// 0 = hidden, 1 = basic, 2 = perf+audio, 3 = full
+bool s_bStatusMuted = false;
 
 // One slot per line of the top-right corner, each remembering the rectangle it
 // drew last time so that it can erase exactly that.  Two slots are in use:
@@ -1924,7 +1926,29 @@ void BareVideoStatusReset (void)
 	}
 }
 
-void BareVideoStatusPrint (const char *pText)
+void BareVideoStatusSetHeader (const char *pLine0, const char *pLine1)
+{
+	if (s_pFrameBuffer == nullptr || !s_bStatusEnabled)
+	{
+		return;
+	}
+
+	s_bHeaderArmed = true;
+	strncpy (s_PinnedLines[0], pLine0 != nullptr ? pLine0 : "", STATUS_LINE_CHARS - 1);
+	s_PinnedLines[0][STATUS_LINE_CHARS - 1] = '\0';
+	strncpy (s_PinnedLines[1], pLine1 != nullptr ? pLine1 : "", STATUS_LINE_CHARS - 1);
+	s_PinnedLines[1][STATUS_LINE_CHARS - 1] = '\0';
+	s_nPinnedCount = HEADER_TEXT_LINES;
+	DrawStatusHeaderBox ();
+	s_nStatusCursor = HEADER_BOX_LINES;
+}
+
+void BareVideoStatusSetMuted (boolean bMuted)
+{
+	s_bStatusMuted = (bMuted != FALSE);
+}
+
+static void StatusPrintImpl (const char *pText)
 {
 	if (s_pFrameBuffer == nullptr || pText == nullptr || !s_bStatusEnabled)
 	{
@@ -1999,6 +2023,21 @@ void BareVideoStatusPrint (const char *pText)
 		}
 		s_nStatusCursor = nLines - 1;
 	}
+}
+
+void BareVideoStatusPrint (const char *pText)
+{
+	if (s_bStatusMuted)
+	{
+		return;
+	}
+
+	StatusPrintImpl (pText);
+}
+
+void BareVideoStatusPrintForced (const char *pText)
+{
+	StatusPrintImpl (pText);
 }
 
 void BareVideoStatus (unsigned nLine, const char *pText)
@@ -2081,6 +2120,316 @@ void BareVideoFill (u32 nColor)
 	// that is only cleared in the cache is a garbage screen with extra steps.
 	// Per present this costs a few hundred microseconds, once per mode change.
 	CleanAndInvalidateDataCacheRange (s_pFrameBuffer->GetBuffer (), nSize);
+}
+
+// Extended CP437 box-drawing and AMI arrow glyphs for the 8x16 Setup grid.
+// Rendered across all 16 scanlines of a cell so borders connect seamlessly.
+static bool IsSetupSpecialGlyph (u8 ch)
+{
+	switch (ch)
+	{
+	case 0xC4: case 0xB3: case 0xDA: case 0xBF: case 0xC0: case 0xD9:
+	case 0xC3: case 0xB4: case 0xC2: case 0xC1: case 0xC5:
+	case 0x10: case 0x11: case 0x18: case 0x19: case 0x1A: case 0x1B:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static u32 GetSetupSpecialGlyphBits (u8 ch, unsigned nLine, unsigned nCharH)
+{
+	const unsigned nMid = nCharH / 2u;
+	switch (ch)
+	{
+	case 0xC4: // ─
+		return nLine == nMid ? 0xFFU : 0x00U;
+	case 0xB3: // │
+		return 0x10U;
+	case 0xDA: // ┌
+		return nLine < nMid ? 0x00U : (nLine == nMid ? 0x1FU : 0x10U);
+	case 0xBF: // ┐
+		return nLine < nMid ? 0x00U : (nLine == nMid ? 0xF0U : 0x10U);
+	case 0xC0: // └
+		return nLine < nMid ? 0x10U : (nLine == nMid ? 0x1FU : 0x00U);
+	case 0xD9: // ┘
+		return nLine < nMid ? 0x10U : (nLine == nMid ? 0xF0U : 0x00U);
+	case 0xC3: // ├
+		return nLine == nMid ? 0x1FU : 0x10U;
+	case 0xB4: // ┤
+		return nLine == nMid ? 0xF0U : 0x10U;
+	case 0xC2: // ┬
+		return nLine < nMid ? 0x00U : (nLine == nMid ? 0xFFU : 0x10U);
+	case 0xC1: // ┴
+		return nLine < nMid ? 0x10U : (nLine == nMid ? 0xFFU : 0x00U);
+	case 0xC5: // ┼
+		return nLine == nMid ? 0xFFU : 0x10U;
+	case 0x10: // ►
+	{
+		static const u8 Glyph[16] = {
+			0x00, 0x00, 0x00, 0x40, 0x60, 0x70, 0x78, 0x7C,
+			0x78, 0x70, 0x60, 0x40, 0x00, 0x00, 0x00, 0x00
+		};
+		return nLine < 16u ? Glyph[nLine] : 0U;
+	}
+	case 0x11: // ◄
+	{
+		static const u8 Glyph[16] = {
+			0x00, 0x00, 0x00, 0x04, 0x0C, 0x1C, 0x3C, 0x7C,
+			0x3C, 0x1C, 0x0C, 0x04, 0x00, 0x00, 0x00, 0x00
+		};
+		return nLine < 16u ? Glyph[nLine] : 0U;
+	}
+	case 0x18: // ↑
+	{
+		static const u8 Glyph[16] = {
+			0x00, 0x00, 0x00, 0x10, 0x38, 0x7C, 0x10, 0x10,
+			0x10, 0x10, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00
+		};
+		return nLine < 16u ? Glyph[nLine] : 0U;
+	}
+	case 0x19: // ↓
+	{
+		static const u8 Glyph[16] = {
+			0x00, 0x00, 0x00, 0x10, 0x10, 0x10, 0x10, 0x10,
+			0x10, 0x7C, 0x38, 0x10, 0x00, 0x00, 0x00, 0x00
+		};
+		return nLine < 16u ? Glyph[nLine] : 0U;
+	}
+	case 0x1A: // →
+	{
+		static const u8 Glyph[16] = {
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x08, 0xFC,
+			0x08, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+		};
+		return nLine < 16u ? Glyph[nLine] : 0U;
+	}
+	case 0x1B: // ←
+	{
+		static const u8 Glyph[16] = {
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x20, 0x7E,
+			0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+		};
+		return nLine < 16u ? Glyph[nLine] : 0U;
+	}
+	default:
+		return 0U;
+	}
+}
+
+static void RenderGridSourceRow (const u8 *pChars, const u32 *pFg, const u32 *pBg,
+				 unsigned nCols, unsigned nSrcY,
+				 unsigned nCharW, unsigned nCharH, u32 *pOutRow)
+{
+	const unsigned nRow = nSrcY / nCharH;
+	const unsigned nLine = nSrcY % nCharH;
+	const unsigned nBase = nRow * nCols;
+
+	for (unsigned nCol = 0; nCol < nCols; nCol++)
+	{
+		const u8 ch = pChars[nBase + nCol];
+		const u32 nFg = pFg[nBase + nCol];
+		const u32 nBg = pBg[nBase + nCol];
+		const u32 nBits = IsSetupSpecialGlyph (ch)
+				? GetSetupSpecialGlyphBits (ch, nLine, nCharH)
+				: s_Font.GetPixelLine (static_cast<char> (ch), nLine);
+
+		u32 *pDst = pOutRow + nCol * nCharW;
+		for (unsigned nBit = 0; nBit < nCharW; nBit++)
+		{
+			pDst[nBit] = ((nBits & (1U << (nCharW - 1u - nBit))) != 0) ? nFg : nBg;
+		}
+	}
+}
+
+void BareVideoPresentGrid (const u8 *pChars, const u32 *pFg, const u32 *pBg,
+			   unsigned nCols, unsigned nRows)
+{
+	if (s_pFrameBuffer == nullptr || pChars == nullptr || pFg == nullptr || pBg == nullptr
+	    || nCols == 0 || nRows == 0)
+	{
+		return;
+	}
+
+	const unsigned nCharW = s_Font.GetCharWidth ();
+	const unsigned nCharH = s_Font.GetCharHeight ();
+	if (nCharW == 0 || nCharH == 0)
+	{
+		return;
+	}
+
+	const unsigned nSrcW = nCols * nCharW;
+	const unsigned nSrcH = nRows * nCharH;
+	constexpr unsigned MaxGridSrcW = 96u * 8u;
+	if (nSrcW > MaxGridSrcW)
+	{
+		return;
+	}
+
+	WaitForDMA ();
+
+	const u32 nPitchBytes = s_pFrameBuffer->GetPitch ();
+	const u32 nPitch = nPitchBytes / static_cast<u32> (sizeof (u32));
+	if (nPitch == 0)
+	{
+		return;
+	}
+
+	// Preserve the 80x28 grid aspect ratio across every HDMI mode (640x480
+	// renders 1:1 pixel-perfect; 800x600..1920x1080 scale cleanly to fill).
+	unsigned nDstW = s_nModeWidth;
+	unsigned nDstH = s_nModeHeight;
+	if (s_nModeWidth * nSrcH >= s_nModeHeight * nSrcW)
+	{
+		nDstH = s_nModeHeight;
+		nDstW = (nDstH * nSrcW + nSrcH / 2u) / nSrcH;
+	}
+	else
+	{
+		nDstW = s_nModeWidth;
+		nDstH = (nDstW * nSrcH + nSrcW / 2u) / nSrcW;
+	}
+	if (nDstW > s_nModeWidth)  nDstW = s_nModeWidth;
+	if (nDstH > s_nModeHeight) nDstH = s_nModeHeight;
+
+	const unsigned nDstX = (s_nModeWidth - nDstW) / 2u;
+	const unsigned nDstY = (s_nModeHeight - nDstH) / 2u;
+
+	u32 *pFB = FrameBufferWords ();
+
+	// Clear outer letterbox margins so no boot text bleeds through.
+	if (nDstY > 0)
+	{
+		FillRect (pFB, nPitch, 0, 0, s_nModeWidth, nDstY, 0x00000000);
+	}
+	if (nDstY + nDstH < s_nModeHeight)
+	{
+		FillRect (pFB, nPitch, 0, nDstY + nDstH,
+			  s_nModeWidth, s_nModeHeight - (nDstY + nDstH), 0x00000000);
+	}
+	if (nDstX > 0)
+	{
+		FillRect (pFB, nPitch, 0, nDstY, nDstX, nDstH, 0x00000000);
+	}
+	if (nDstX + nDstW < s_nModeWidth)
+	{
+		FillRect (pFB, nPitch, nDstX + nDstW, nDstY,
+			  s_nModeWidth - (nDstX + nDstW), nDstH, 0x00000000);
+	}
+
+	static u32 s_GridSrcRow[MaxGridSrcW];
+
+	if (nDstW == nSrcW && nDstH == nSrcH)
+	{
+		for (unsigned nY = 0; nY < nSrcH; nY++)
+		{
+			RenderGridSourceRow (pChars, pFg, pBg, nCols, nY, nCharW, nCharH,
+					     s_GridSrcRow);
+			memcpy (pFB + (nDstY + nY) * nPitch + nDstX,
+				s_GridSrcRow, nSrcW * sizeof (u32));
+		}
+	}
+	else
+	{
+		if (nDstW > s_nRowBufferPixels)
+		{
+			delete[] s_pRowBuffer;
+			delete[] s_pRowBuffer2;
+			s_pRowBuffer = new u32[nDstW];
+			s_pRowBuffer2 = new u32[nDstW];
+			s_nRowBufferPixels = (s_pRowBuffer != nullptr && s_pRowBuffer2 != nullptr)
+					   ? nDstW : 0;
+			if (s_nRowBufferPixels == 0)
+			{
+				delete[] s_pRowBuffer;
+				delete[] s_pRowBuffer2;
+				s_pRowBuffer = nullptr;
+				s_pRowBuffer2 = nullptr;
+			}
+		}
+
+		if (s_pRowBuffer != nullptr && s_pRowBuffer2 != nullptr && s_nRowBufferPixels >= nDstW)
+		{
+			EnsureHorizTable (nSrcW, nDstW);
+
+			u32 *pRowA = s_pRowBuffer;
+			u32 *pRowB = s_pRowBuffer2;
+			unsigned nRowA = ~0u;
+			unsigned nRowB = ~0u;
+			const unsigned nVStep = (nSrcH << 16) / nDstH;
+
+			for (unsigned nY = 0; nY < nDstH; nY++)
+			{
+				const unsigned nVPos = nY * nVStep;
+				const unsigned nY0 = nVPos >> 16;
+				unsigned nY1 = nY0 + 1u;
+				if (nY1 >= nSrcH)
+				{
+					nY1 = nSrcH - 1u;
+				}
+				const unsigned nMix = ((nVPos & 0xFFFFu) * 257u) >> 16;
+
+				if (nRowA != nY0)
+				{
+					if (nRowB == nY0)
+					{
+						u32 *pTmp = pRowA;
+						pRowA = pRowB;
+						pRowB = pTmp;
+						const unsigned nTmp = nRowA;
+						nRowA = nRowB;
+						nRowB = nTmp;
+					}
+					else
+					{
+						RenderGridSourceRow (pChars, pFg, pBg, nCols, nY0,
+								     nCharW, nCharH, s_GridSrcRow);
+						ResampleRowFast (s_GridSrcRow, nSrcW, pRowA, nDstW);
+						nRowA = nY0;
+					}
+				}
+
+				u32 *pDst = pFB + (nDstY + nY) * nPitch + nDstX;
+				if (nMix == 0 || nY1 == nY0)
+				{
+					memcpy (pDst, pRowA, nDstW * sizeof (u32));
+					continue;
+				}
+
+				if (nRowB != nY1)
+				{
+					RenderGridSourceRow (pChars, pFg, pBg, nCols, nY1,
+							     nCharW, nCharH, s_GridSrcRow);
+					ResampleRowFast (s_GridSrcRow, nSrcW, pRowB, nDstW);
+					nRowB = nY1;
+				}
+				MixRow (pRowA, pRowB, pDst, nDstW, nMix);
+			}
+		}
+		else
+		{
+			// Nearest-neighbour fallback if row buffers failed to allocate.
+			unsigned nCachedY = ~0u;
+			for (unsigned nY = 0; nY < nDstH; nY++)
+			{
+				const unsigned nSrcY = nY * nSrcH / nDstH;
+				if (nSrcY != nCachedY)
+				{
+					RenderGridSourceRow (pChars, pFg, pBg, nCols, nSrcY,
+							     nCharW, nCharH, s_GridSrcRow);
+					nCachedY = nSrcY;
+				}
+				u32 *pDst = pFB + (nDstY + nY) * nPitch + nDstX;
+				for (unsigned nX = 0; nX < nDstW; nX++)
+				{
+					pDst[nX] = s_GridSrcRow[nX * nSrcW / nDstW];
+				}
+			}
+		}
+	}
+
+	CleanAndInvalidateDataCacheRange (s_pFrameBuffer->GetBuffer (),
+					  nPitchBytes * s_nModeHeight);
 }
 
 /// \brief Paint black everything the picture does not cover.
@@ -2244,41 +2593,47 @@ boolean BareVideoScreenshot (void)
 	return FALSE;
 }
 
-void BareVideoFooterSetVisible (boolean bVisible)
+void BareVideoFooterSetMode (unsigned nMode)
 {
+	if (nMode > 3u)
+	{
+		nMode = 0u;
+	}
+
+	const boolean bVisible = nMode != 0u ? TRUE : FALSE;
 	const boolean bWas = s_bFooterVisible;
 
-	if (bWas == bVisible)
-	{
-		return;
-	}
+	s_nFooterMode = nMode;
 
 	if (bWas && !bVisible)
 	{
-		// Turning it OFF.  The slot holds the last text it was given (see
-		// BareVideoNoteHiddenPanelText), so there is a rectangle to hand back
-		// and a text to forget, and ClearSlot() does both.
-		//
-		// This is done *before* the switch, and that ordering is the whole
-		// fix: BareVideoLine() and DrawSlot() both used to consult
-		// s_bFooterVisible, so with the flag already off there was no way to
-		// reach the rectangle - the line stayed on screen for ever, which is
-		// exactly "no se borra su zona y se queda la información congelada".
-		//
-		// No BareVideoRepaint() any more: the slot lives in the reserved strip
-		// at the bottom, which the emulator never draws to, so there is no
-		// picture underneath to restore.  Filling the rectangle black *is* the
-		// erase.
+		// Turning it OFF.  ClearSlot() must run while s_bFooterVisible is
+		// still TRUE so it erases the remembered rectangle cleanly.
 		ClearSlot (0);
 	}
 
 	s_bFooterVisible = bVisible;
 
+	if (!bWas && bVisible)
+	{
+		DrawSlot (0);
+	}
+}
+
+unsigned BareVideoFooterMode (void)
+{
+	return s_nFooterMode;
+}
+
+void BareVideoFooterSetVisible (boolean bVisible)
+{
 	if (bVisible)
 	{
-		// Turning it ON: draw once immediately, so the first thing visible
-		// sees is the panel and not a second of nothing.
-		DrawSlot (0);
+		BareVideoFooterSetMode (s_nFooterMode != 0u ? s_nFooterMode : 1u);
+	}
+	else
+	{
+		BareVideoFooterSetMode (0u);
 	}
 }
 

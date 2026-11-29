@@ -96,6 +96,9 @@ boolean BareThreadExiting (void);
 /// \brief Did the core ask to quit ("exit" in DOS, E_Exit, panic)?
 boolean BareCoreWantsExit (void);
 
+/// \brief Did the user press Ctrl+F1 inside DOS to open BM-DOS Setup?
+boolean BareCoreWantsSetup (void);
+
 /// \brief TRUE while the emulated machine is paused (Alt+Pause).
 ///\t   The frame loop stops calling retro_run() and stops pacing; nothing is
 ///\t   reset, so resuming continues from the same emulated instant.
@@ -176,12 +179,17 @@ u64     BareVideoFramesChanged (void);
 ///\t   written and closed successfully.
 boolean BareVideoScreenshot (void);
 
-/// \brief Show or hide the bottom status line.  Hidden at boot; the PetSis key
-///\t   (ImpPt / Print Screen) toggles it.  Hiding it also clears the strip,
-///\t   because the emulator never repaints the part of the screen its own
-///\t   picture does not cover.
-void    BareVideoFooterSetVisible (boolean bVisible);
-boolean BareVideoFooterVisible (void);
+/// \brief Show, cycle or hide the bottom status line.  Hidden at boot (mode 0);
+///\t   the PetSis key (ImpPt / Print Screen) cycles modes:
+///\t     0 = hidden
+///\t     1 = basic (<= 80 chars, fits 640x480; includes net/IP when enabled)
+///\t     2 = perf + audio (<= 80 chars, fits 640x480; includes net/IP)
+///\t     3 = full single-line diagnostic (for 1280x720+)
+///\t   Hiding it (mode 0) also clears the strip.
+void     BareVideoFooterSetVisible (boolean bVisible);
+boolean  BareVideoFooterVisible (void);
+void     BareVideoFooterSetMode (unsigned nMode);
+unsigned BareVideoFooterMode (void);
 
 /// \brief One line of status text, ON TOP of the emulator's picture.
 ///\t   nRow is the line slot (0 = the panel, 1 = a message from the core);
@@ -242,10 +250,22 @@ void    BareVideoSetSourceAspect (unsigned nAspectX, unsigned nAspectY);
 /// \brief Presents with a null buffer: the core says "nothing changed".
 u64     BareVideoDuplicatePresents (void);
 
-/// \brief Append one line of status text and advance to the next one.
-///\t   Anything that goes wrong after this point has to come out here,
-///\t   because there is no other output left.
+/// \brief Pin the two-line BM-DOS welcome banner explicitly into the top MS-DOS
+///\t   box, independent of boot_log muting, so internal debug prints can never
+///\t   hijack the header box when boot_log = off.
+void    BareVideoStatusSetHeader (const char *pLine0, const char *pLine1);
+
+/// \brief Silence non-forced BareVideoStatusPrint() calls (boot_log = off).
+///\t   Errors and watchdog stalls use BareVideoStatusPrintForced() instead.
+void    BareVideoStatusSetMuted (boolean bMuted);
+
+/// \brief Append one line of status text and advance to the next one (obeys
+///\t   BareVideoStatusSetMuted).
 void    BareVideoStatusPrint (const char *pText);
+
+/// \brief Append one line of status text even when muted (boot failures, stall
+///\t   watchdog, display mismatch explanation).
+void    BareVideoStatusPrintForced (const char *pText);
 
 /// \brief How many status lines fit on the display at the current mode.
 unsigned BareVideoStatusLines (void);
@@ -253,6 +273,13 @@ unsigned BareVideoStatusLines (void);
 /// \brief Fill the visible page with one colour (used to wipe the display
 ///\t   before status text is written).
 void    BareVideoFill (u32 nColor);
+
+/// \brief Render an nCols x nRows (e.g. 80x28) character grid with per-cell
+///\t   foreground/background XRGB8888 colours, scaled proportionally to the
+///\t   active display mode (1:1 at 640x480, smoothly scaled up to 1920x1080).
+///\t   Does not disturb the emulator frame counters or status overlay flags.
+void    BareVideoPresentGrid (const u8 *pChars, const u32 *pFg, const u32 *pBg,
+			      unsigned nCols, unsigned nRows);
 
 /// \brief One-line report on whether a file is reachable: one line saying
 ///\t   what fopen() thinks and what std::filesystem::canonical() thinks.
@@ -309,6 +336,33 @@ void    BareInputDeinit (void);
 /// \brief Service USB and turn it into libretro key/mouse state.  Called once
 ///	   per frame by the core's input poll callback.
 void    BareInputPoll (void);
+
+// Modifier bitmask reported alongside Setup UI key events.
+constexpr u8 BARE_UI_MOD_SHIFT = 0x01;
+constexpr u8 BARE_UI_MOD_CTRL  = 0x02;
+constexpr u8 BARE_UI_MOD_ALT   = 0x04;
+constexpr u8 BARE_UI_MOD_ALTGR = 0x08;
+constexpr u8 BARE_UI_MOD_CAPS  = 0x10;
+
+/// \brief Route USB key events into the Setup UI ring buffer instead of
+///\t   DOSBox / DOS hotkeys (implemented in bare_libretro.cpp).
+void    BareInputSetUIMode (boolean bActive);
+
+/// \brief Pop the next queued Setup UI key event, or FALSE if empty.
+boolean BareInputPopUIKey (unsigned *pRetroKey, u8 *pMods, boolean *pDown);
+
+// ---------------------------------------------------------------------------
+// BIOS Setup utility - bare_setup.cpp
+// ---------------------------------------------------------------------------
+
+/// \brief Run the AMI-style BM-DOS Setup screen.
+/// \param pBoardName  Raspberry Pi model string from BareSysInfoBoardName().
+/// \param pSnapshot   BM-DOS snapshot string (DOSBOX_SNAPSHOT).
+/// \param bFromDOS    TRUE if entered via Ctrl+F1 from a running DOS session.
+/// \return TRUE if settings were saved (caller must flush SD and reboot);
+///\t    FALSE if exited without saving.
+boolean BareSetupRun (const char *pBoardName, const char *pSnapshot,
+		      boolean bFromDOS);
 
 // ---------------------------------------------------------------------------
 // SoC information - bare_sysinfo.cpp

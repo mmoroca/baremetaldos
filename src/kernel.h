@@ -153,6 +153,10 @@ private:
 
 	/// \brief Set once nothing more can be shown on screen.
 	boolean m_bDisplayOwned;
+
+	/// \brief Set when the user saved changes in boot-time BM-DOS Setup so
+	///\t   Run() returns ShutdownReboot immediately and Cleanup() flushes SD.
+	boolean m_bRebootAfterSetup;
 };
 
 #endif
