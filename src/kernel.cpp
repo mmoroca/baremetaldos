@@ -275,7 +275,8 @@ const char *CKernel::NetPanelText (void) const
 		return BareNetPanel (TRUE, TRUE, TRUE, Address);
 	}
 
-	return BareNetPanel (TRUE, FALSE, m_pNet->GetNetDeviceLayer ()->IsRunning (), nullptr);
+	return BareNetPanel (TRUE, FALSE, m_pNet->GetNetDeviceLayer ()->IsRunning (),
+			     nullptr, m_bNetStatic);
 }
 
 boolean CKernel::Initialize (void)
@@ -379,6 +380,8 @@ boolean CKernel::Initialize (void)
 			else
 			{
 				Report ("net: stack failed to initialise; no network this boot");
+				delete m_pNet;
+				m_pNet = nullptr;
 			}
 		}
 
@@ -489,70 +492,30 @@ boolean CKernel::Initialize (void)
 	// protected, which is exactly what a derived class is for.  GetFrameBuffer()
 	// hands back the CBcmFrameBuffer that CScreenDevice::Initialize() built from
 	// cmdline.txt's width= / height=.
+	boolean bDisplayMismatch = FALSE;
+	boolean bMismatchFromConf = FALSE;
+	unsigned nMismatchReqW = 0;
+	unsigned nMismatchReqH = 0;
 	{
 		CBcmFrameBuffer *pConsoleFB = mScreen.GetFrameBuffer ();
 
 		if (pConsoleFB != nullptr && pConsoleFB->GetWidth () != 0)
 		{
-			// What GetWidth()/GetHeight() return is the *physical* size the
-			// console asked the firmware for - CBcmFrameBuffer::GetWidth()
-			// returns m_nWidth, the number in SetPhysWidthHeight, not a
-			// read-back (lib/bcmframebuffer.cpp).  When cmdline.txt had no
-			// width=/height= at all, the console asked for 0x0 and the
-			// constructor filled m_nWidth from PROPTAG_GET_DISPLAY_DIMENSIONS,
-			// which is the display's size with the overscan border already
-			// subtracted: that is where 1824x984 came from, the firmware's
-			// answer rather than a mode anybody chose.
-			//
-			// So this compares two *requests*, and that is all it can honestly
-			// do.  The virtual height is not compared: the console asks for 0
-			// (single page) and this port asks for twice the physical height
-			// (two pages), and those two requests have never been seen to
-			// disturb each other - it is the physical geometry that has to
-			// match.
 			const unsigned nConsoleWidth  = pConsoleFB->GetWidth ();
 			const unsigned nConsoleHeight = pConsoleFB->GetHeight ();
 
 			if (   nConsoleWidth  != Config.nWidth
 			    || nConsoleHeight != Config.nHeight)
 			{
-				// Forced past boot_log=off: a line that explains why the
-				// picture is not the size you asked for has to be readable.
-				m_bReportForced = TRUE;
-
-				// "boot.conf says" only if the file actually said it: the
-				// value is the built-in default otherwise, and blaming a
-				// file for a number that is not in it is how a support
-				// thread starts.
-				Report ("display: %s has %ux%u, cmdline.txt gives %ux%u",
-					Config.bHaveDisplay ? "boot.conf" : "the default",
-					Config.nWidth, Config.nHeight,
-					nConsoleWidth, nConsoleHeight);
-				Report ("display: using cmdline.txt; to change it, edit width=%u height=%u there",
-					nConsoleWidth, nConsoleHeight);
-
-				// The other way the number can come out short, and it is the
-				// one that produced 1824x984 on a 1080p TV: the firmware
-				// subtracts an overscan border from the display mode before it
-				// answers, and in CEA (TV) modes that border is 48 px per edge
-				// by default.  So a mode that "does not exist" may simply be
-				// the requested one minus 96 in each direction.  Said as a
-				// possibility, not as a diagnosis, because only config.txt
-				// knows.
-				if (   nConsoleWidth  < Config.nWidth
-				    || nConsoleHeight < Config.nHeight)
-				{
-					Report ("if it is smaller than you asked, overscan: disable_overscan=1");
-				}
+				bDisplayMismatch = TRUE;
+				bMismatchFromConf = Config.bHaveDisplay ? TRUE : FALSE;
+				nMismatchReqW = Config.nWidth;
+				nMismatchReqH = Config.nHeight;
 
 				CLogger::Get ()->Write (GetKernelName (), LogWarning,
 							"Display from cmdline.txt %ux%u (config asked %ux%u)",
 							nConsoleWidth, nConsoleHeight,
 							Config.nWidth, Config.nHeight);
-
-				// Only this explanation is forced; the rest of the boot
-				// obeys boot_log again.
-				m_bReportForced = FALSE;
 			}
 
 			// The port follows the console, whatever the file said.
@@ -594,6 +557,23 @@ boolean CKernel::Initialize (void)
 		// boot_log = off, and pin it explicitly so internal debug prints can
 		// never take its two slots.
 		BareVideoStatusSetHeader (Header0, Header1);
+	}
+	if (bDisplayMismatch)
+	{
+		// Printed *after* BareVideoInit() owns the framebuffer so the warning
+		// actually stays visible on screen even when boot_log = off.
+		m_bReportForced = TRUE;
+		Report ("display: %s has %ux%u, cmdline.txt gives %ux%u",
+			bMismatchFromConf ? "boot.conf" : "the default",
+			nMismatchReqW, nMismatchReqH,
+			Config.nWidth, Config.nHeight);
+		Report ("display: using cmdline.txt; to change it, edit width=%u height=%u there",
+			Config.nWidth, Config.nHeight);
+		if (Config.nWidth < nMismatchReqW || Config.nHeight < nMismatchReqH)
+		{
+			Report ("if it is smaller than you asked, overscan: disable_overscan=1");
+		}
+		m_bReportForced = FALSE;
 	}
 	Report ("Display %ux%u", Config.nWidth, Config.nHeight);
 
@@ -684,6 +664,15 @@ boolean CKernel::Initialize (void)
 							     DOSBOX_SNAPSHOT, FALSE);
 			if (bSaved)
 			{
+				// If the user switched boot_log to off in Setup, discard this
+				// aborted boot's new dosbox.log (leaving any rotated .bak from
+				// the previous boot intact and no empty/stale dosbox.log).
+				TBootConfig NewCfg;
+				ReadBootConfig (&NewCfg);
+				if (!NewCfg.bHaveLogFile || strcmp (NewCfg.BootLog, "off") == 0)
+				{
+					BareLogDiscard ();
+				}
 				m_bRebootAfterSetup = TRUE;
 				return TRUE;
 			}
@@ -1286,13 +1275,16 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 	unsigned nCoreHz = 0;
 
 	// The last full second the pacer was watched over, for the panel.
-	u64 nPacePresentedStart = 0;		// BareVideoFramesPresented() at the start
-	u64 nPaceDupedStart = 0;		// BareVideoDuplicatePresents() at the start
-	u64 nPaceDroppedStart = 0;		// BareAudioDroppedSamples() at the start
+	u64 nRefStart = BareMicros ();
+	u64 nFrameIndex = 0;
+
+	u64 nPacePresentedStart = BareVideoFramesPresented ();
+	u64 nPaceDupedStart = BareVideoDuplicatePresents ();
+	u64 nPaceDroppedStart = BareAudioDroppedSamples ();
 	u64 nPaceCallMicros = 0;		// sum of retro_run() durations this window
 	u64 nPaceYieldMicros = 0;		// sum of end-of-frame network yield durations
 	u64 nWaitMicros = 0;			// sum of the time this loop spent waiting
-	u64 nPaceMicrosStart = 0;
+	u64 nPaceMicrosStart = nRefStart;
 
 	// Published once per second and read by BuildPanel() (which lives above
 	// this function, hence s_Pace* at file scope - see its declaration).
@@ -1302,8 +1294,10 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 	unsigned nPaceBoundsStart = 0;
 	u64 nLastChangedForGovernor = BareVideoFramesChanged ();		// ...at the start of this one-second window
 
-	u64 nRefStart = BareMicros ();
-	u64 nFrameIndex = 0;
+	// Track panel mode and pause state transitions so PetSis and Alt+Pause
+	// redraw immediately even while paused.
+	unsigned nLastPanelMode = 0u;
+	boolean bWasPaused = FALSE;
 
 	// Pacer health, reported once a second while it is bad and once when it
 	// recovers.  nLateFrames counts frames whose slot had already passed;
@@ -1327,6 +1321,36 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 		// stall to the watchdog, which is not.
 		if (BareCorePaused ())
 		{
+			// Drain queued USB keyboard events at task level while paused so
+			// Alt+Pause (resume), PetSis, Ctrl+F5, Ctrl+F9 and Ctrl+Alt+Del
+			// all keep working cleanly.
+			BareInputPoll ();
+
+			if (BareTakeScreenshotRequest ())
+			{
+				(void) BareVideoScreenshot ();
+			}
+
+			// Refresh the PetSis panel immediately on entering pause, on
+			// mode toggle, or once per second so "PAUSED" is visible.
+			if (BareVideoFramesPresented () != 0)
+			{
+				const unsigned nPanelMode = BareVideoFooterMode ();
+				const u64 nPauseTickNow = BareMicros ();
+				if (!bWasPaused || nPanelMode != nLastPanelMode
+				    || (nPanelMode != 0u && nPauseTickNow - nLastPanelMicros > 1000000))
+				{
+					nLastPanelMode = nPanelMode;
+					if (nPanelMode != 0u)
+					{
+						nLastPanelMicros = nPauseTickNow;
+						BareSysInfoRefresh ();
+						BareVideoFooter (0, BuildPanel (nPanelMode, NetPanelText ()));
+					}
+				}
+			}
+			bWasPaused = TRUE;
+
 			const u64 nPauseEnd = BareMicros () + 20000ULL;
 			BareThreadYieldOthers (64, 19000);
 			const u64 nPauseNow = BareMicros ();
@@ -1343,6 +1367,11 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 
 			continue;
 		}
+
+		// Coming back from pause: force an immediate panel refresh so the
+		// "PAUSED" indicator clears without waiting up to 1 s.
+		const boolean bJustResumed = bWasPaused;
+		bWasPaused = FALSE;
 
 		// --- the slot for this call, paid *before* the call -------------------
 		// See the long note further down: the wait used to sit after
@@ -1435,19 +1464,19 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 
 				if (nMilliHz != 0)
 				{
-					// The core's rate.  Rounded up to the nearest microsecond
-					// rather than truncated, so 59.923 Hz does not become
-					// 59.99, and clamped only by the sanity ceiling above.
-					unsigned nHz = (nMilliHz + 500) / 1000;
-					if (nHz == 0)
+					// Compute frame budget directly from millihertz so
+					// 59.923 Hz -> 16688 us and 70.086 Hz -> 14268 us
+					// instead of truncating/rounding to integer Hz first.
+					unsigned nClamped = nMilliHz;
+					if (nClamped < 1000u)
 					{
-						nHz = 1;
+						nClamped = 1000u;
 					}
-					if (nHz > nMaxHz)
+					if (nClamped > nMaxHz * 1000u)
 					{
-						nHz = nMaxHz;
+						nClamped = nMaxHz * 1000u;
 					}
-					nFrameMicros = (1000000 + nHz / 2) / nHz;
+					nFrameMicros = (1000000000ULL + nClamped / 2u) / nClamped;
 				}
 				else
 				{
@@ -1529,10 +1558,15 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 			BareVideoTimingTake (&nVidScaleUs, &nVidBlitUs);
 
 			static unsigned s_nOkPaceSeconds = 0;
-			if (nZeroWaitFrames * 2 >= nPacerWindowFrames)
+			const bool bOverBudget = nPerFrame >= nFrameMicros;
+			const bool bPacerBroken = (nZeroWaitFrames * 2 >= nPacerWindowFrames)
+						  && (nPerFrame * 10 < nFrameMicros * 8);
+			const bool bGovIdle = strstr (BareSysInfoGovernorState (), " idle") != nullptr;
+
+			if (bPacerBroken)
 			{
 				Report ("pace: %llu/%llu frames never waited, %llu us/frame"
-					" (budget %u, call %u yld %u vid %u+%uus) - the pacer is not working",
+					" (budget %u, call %u yld %u vid %u+%uus) - pacer running fast",
 					(unsigned long long) nZeroWaitFrames,
 					(unsigned long long) nPacerWindowFrames,
 					(unsigned long long) nPerFrame,
@@ -1541,6 +1575,23 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 					nVidScaleUs, nVidBlitUs);
 				bPacerComplained = TRUE;
 				s_nOkPaceSeconds = 0;
+			}
+			else if (nZeroWaitFrames * 2 >= nPacerWindowFrames && bOverBudget && !bGovIdle)
+			{
+				// Host frame legitimately took longer than budget while active
+				// (not idling at 600 MHz on a still DOS prompt): report on entry
+				// and at most every 10 s instead of flooding once per second.
+				if (!bPacerComplained || ++s_nOkPaceSeconds >= 10)
+				{
+					Report ("pace: over budget, %llu us/frame"
+						" (budget %u, call %u yld %u vid %u+%uus)",
+						(unsigned long long) nPerFrame,
+						static_cast<unsigned> (nFrameMicros),
+						nAvgCallUs, nAvgYieldUs,
+						nVidScaleUs, nVidBlitUs);
+					bPacerComplained = TRUE;
+					s_nOkPaceSeconds = 0;
+				}
 			}
 			else if (bPacerComplained)
 			{
@@ -1559,8 +1610,9 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 				const unsigned nWaitPct = nNow > nPaceMicrosStart
 					? static_cast<unsigned> (nWaitMicros * 100 / (nNow - nPaceMicrosStart))
 					: 0;
-				Report ("pace: ok %llu us/frame, %llu fps"
+				Report ("pace: %s %llu us/frame, %llu fps"
 					" (call %u yld %u vid %u+%uus, wait %u%%)",
+					bGovIdle ? "idle" : "ok",
 					(unsigned long long) nPerFrame,
 					(unsigned long long) nPacerWindowFrames,
 					nAvgCallUs, nAvgYieldUs,
@@ -1776,7 +1828,6 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 			// Cycling the panel with PetSis (0 -> 1 -> 2 -> 3 -> 0) redraws
 			// immediately on every mode transition so the user never waits
 			// for the next one-second tick.
-			static unsigned nLastPanelMode = 0u;
 			const unsigned nPanelMode = BareVideoFooterMode ();
 			if (nPanelMode != nLastPanelMode)
 			{
@@ -1790,7 +1841,8 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 			}
 
 			if (nPanelMode != 0u
-			    && (bNetJustCameUp || BareMicros () - nLastPanelMicros > 1000000))
+			    && (bJustResumed || bNetJustCameUp
+				|| BareMicros () - nLastPanelMicros > 1000000))
 			{
 				nLastPanelMicros = BareMicros ();
 				BareSysInfoRefresh ();
@@ -1811,8 +1863,10 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 
 			const unsigned nHandBacks = BareThreadHandBacksSinceReport ();
 			const unsigned nYields = BareThreadEmulatorYields ();
-			const unsigned nDrives = BareThreadTrueDrivesSinceReport ();
-			const unsigned nBounds = BareThreadBoundariesSinceReport ();
+			// Use the pacer's already-accumulated boundary/drive totals:
+			// BareThread*SinceReport() were already drained per frame above.
+			const unsigned nDrives = s_PaceDrives;
+			const unsigned nBounds = s_PaceBounds;
 
 			// The emulator has the screen but is not painting it.  Take the
 			// display back: a frozen picture explains nothing (forced past

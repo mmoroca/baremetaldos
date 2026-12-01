@@ -481,6 +481,11 @@ void ComputeDestination (unsigned nSrcWidth, unsigned nSrcHeight)
 		}
 	}
 
+	const unsigned nPrevX = s_nDstX;
+	const unsigned nPrevY = s_nDstY;
+	const unsigned nPrevW = s_nDstWidth;
+	const unsigned nPrevH = s_nDstHeight;
+
 	if (nDstW != 0)
 	{
 		s_nDstWidth = nDstW;
@@ -509,6 +514,17 @@ void ComputeDestination (unsigned nSrcWidth, unsigned nSrcHeight)
 	// minus the reserved strip at the bottom (see above).
 	s_nDstX = (s_nModeWidth - s_nDstWidth) / 2;
 	s_nDstY = (nAvailH - s_nDstHeight) / 2;
+
+	// If a mode or aspect change shrank or shifted the destination rectangle
+	// so it no longer covers the previous one, wipe the newly exposed margins
+	// right after presenting this frame.
+	if (nPrevW != 0 && nPrevH != 0
+	    && (s_nDstX > nPrevX || s_nDstY > nPrevY
+		|| s_nDstX + s_nDstWidth < nPrevX + nPrevW
+		|| s_nDstY + s_nDstHeight < nPrevY + nPrevH))
+	{
+		s_nWipeAfterPresents = 1;
+	}
 
 	if (s_nDstWidth > s_nRowBufferPixels)
 	{
@@ -1360,6 +1376,10 @@ void BareVideoPresent (const u32 *pPixels, unsigned nWidth, unsigned nHeight,
 	{
 		s_nWipeAfterPresents = 0;
 
+		// Ensure any async DMA writing the new or previous frame finishes
+		// before clearing the margins around the active rectangle.
+		WaitForDMA ();
+
 		// Only the margins, and after the picture: no black frame, no second
 		// present of the same frame, no flash.  .70 did "fill + present again"
 		// and that is the black frame the boot was showing between two copies
@@ -1695,10 +1715,14 @@ void BareVideoSetRefreshHz (double fHz)
 	// than the announced rate, DOSBox-core never returns to retro_run() and
 	// loops on its own, so kernel.cpp's pacer never runs.  See the long note
 	// on s_nFrameDrives in bare_thread.cpp.
-	const unsigned nHz = (nMilliHz + 500) / 1000;
-	if (nHz != 0)
+	// Compute the frame budget directly from millihertz (avoid rounding to
+	// integer Hz first: 59.923 Hz is 16688 us, not 16667 us; 70.086 Hz is
+	// 14268 us, not 14286 us).
+	if (nMilliHz != 0)
 	{
-		BareThreadSetFrameBudget ((1000000 + nHz / 2) / nHz);
+		const unsigned nBudgetUs = static_cast<unsigned> (
+			(1000000000ULL + nMilliHz / 2u) / nMilliHz);
+		BareThreadSetFrameBudget (nBudgetUs);
 	}
 
 	// One number, one line, and it is the mode's own rate because that is all
@@ -2507,29 +2531,42 @@ boolean BareVideoScreenshot (void)
 	// yet, and the check is done by trying to *read* it - on FatFs there is no
 	// O_EXCL, and fopen("rb") is the only honest way to ask "is this name free?"
 	// without creating something.
+	// Finish any in-flight async SetArea() DMA before reading the hardware
+	// framebuffer so the captured BMP never tears mid-frame.
+	WaitForDMA ();
+
 	static unsigned s_nShot = 0;
 	char Path[40];
 	boolean bOpened = FALSE;
 	FILE *pFile = nullptr;
-	for (unsigned nTry = 0; nTry < 100 && !bOpened; nTry++)
+	while (s_nShot < 10000u && !bOpened)
 	{
-		snprintf (Path, sizeof Path, "SD:/DOSBOX/SHOT%04u.BMP", s_nShot++);
+		snprintf (Path, sizeof Path, "SD:/DOSBOX/SHOT%04u.BMP", s_nShot);
 
 		FILE *pExists = fopen (Path, "rb");
 		if (pExists != nullptr)
 		{
 			fclose (pExists);
-			continue;		// that number is taken: next one
+			s_nShot++;		// that number is taken: next one
+			continue;
 		}
 
 		pFile = fopen (Path, "wb");
-		bOpened = pFile != nullptr ? TRUE : FALSE;
+		if (pFile == nullptr)
+		{
+			// Cannot create file (e.g. missing directory or write error):
+			// stop immediately instead of burning through remaining numbers.
+			break;
+		}
+		s_nShot++;
+		bOpened = TRUE;
 	}
 
 	if (!bOpened)
 	{
 		CLogger::Get ()->Write (FromVideo, LogWarning,
-					"screenshot: no free SHOTnnnn.BMP name (100 tried)");
+					"screenshot: cannot create SHOTnnnn.BMP (next %04u)",
+					s_nShot);
 		return FALSE;
 	}
 
@@ -2666,6 +2703,24 @@ static void BareVideoNoteHiddenPanelText (const char *pText)
 
 	memcpy (Slot.Text, pText, nChars);
 	Slot.Text[nChars] = '\0';
+
+	// Keep the slot geometry populated too so the first PetSis toggle paints
+	// immediately (DrawSlot skips nWidth == 0) and toggling off erases the
+	// full width even if the hidden text grew longer than the previous draw.
+	const unsigned nLineHeight = s_Font.GetCharHeight () + 2;
+	unsigned nWidth = static_cast<unsigned> (nChars) * s_Font.GetCharWidth ()
+			  + 2 * PanelMargin;
+	if (nWidth > s_nModeWidth)
+	{
+		nWidth = s_nModeWidth;
+	}
+	Slot.nX = 0;
+	Slot.nY = s_nModeHeight > nLineHeight ? s_nModeHeight - nLineHeight : 0;
+	if (nWidth > Slot.nWidth)
+	{
+		Slot.nWidth = nWidth;
+	}
+	Slot.nHeight = nLineHeight;
 }
 
 // Erase one slot: paint its remembered rectangle black and empty its text.

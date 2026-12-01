@@ -286,6 +286,62 @@ int main (int argc, char **argv)
 	Expect (Def.nWidth == 1280 && Def.nHeight == 720 && Def.nCpuCycles == 40000,
 		"Pi 5 defaults: 1280x720 + 40000 cycles");
 
+	bare_setup::ApplyOptimizedDefaults (Def, "CM5");
+	Expect (Def.nWidth == 1280 && Def.nHeight == 720 && Def.nCpuCycles == 40000,
+		"CM5 defaults match Pi 5: 1280x720 + 40000 cycles");
+
+	// 4b. Edge cases: loglevel<3 auto-promotion on boot_log!=off, WPA with #/"/\,
+	//     empty static gateway, and cycles=max preservation.
+	std::printf ("casos limite (loglevel, WPA con #/\", gateway vacio, cycles=max)\n");
+	{
+		// Seed cmdline with loglevel=2 and dosbox.conf with cycles=max
+		bare_setup::WriteFileLines (CmdlinePath.c_str (),
+			{ "loglevel=2 logdev=tty1 keymap=es width=640 height=480 socmaxtemp=75" });
+		std::vector<std::string> Dbx;
+		bare_setup::ReadFileLines (DosboxPath.c_str (), Dbx);
+		for (std::string &L : Dbx)
+		{
+			if (L.find ("cycles=") == 0)
+			{
+				L = "cycles=max";
+			}
+		}
+		bare_setup::WriteFileLines (DosboxPath.c_str (), Dbx);
+
+		bare_setup::TConfig EdgeOrig;
+		bare_setup::LoadAll (Paths, EdgeOrig, SoundFonts, bHasWifiFw);
+		Expect (EdgeOrig.nCmdlineLogLevel == 2, "loaded loglevel=2 from cmdline.txt");
+		Expect (EdgeOrig.CpuCyclesRaw == "max", "preserved cycles=max on load");
+
+		bare_setup::TConfig EdgeCur = EdgeOrig;
+		EdgeCur.nBootLog = 2; // auto -> must promote loglevel=2 to loglevel=4
+		EdgeCur.nNetMode = bare_setup::NET_MODE_STATIC;
+		EdgeCur.IP = "10.0.0.5";
+		EdgeCur.Netmask = "255.255.255.0";
+		EdgeCur.Gateway.clear ();
+		EdgeCur.bWifi = true;
+		EdgeCur.WifiSsid = "My#Net\"1";
+		EdgeCur.WifiPsk = "P@ss#\"\\word";
+		EdgeCur.bIpx = !EdgeOrig.bIpx; // trigger dosbox.conf save while keeping cycles=max
+
+		std::string EdgeSum;
+		Expect (bare_setup::SaveModified (Paths, EdgeOrig, EdgeCur, EdgeSum),
+			"SaveModified edge cases succeeds");
+		Expect (FileContains (CmdlinePath.c_str (), "loglevel=4"),
+			"boot_log=auto promoted cmdline.txt loglevel=2 -> loglevel=4");
+		Expect (FileContains (DosboxPath.c_str (), "cycles=max"),
+			"cycles=max preserved across dosbox.conf save");
+
+		bare_setup::TConfig EdgeReload;
+		bare_setup::LoadAll (Paths, EdgeReload, SoundFonts, bHasWifiFw);
+		Expect (EdgeReload.WifiSsid == "My#Net\"1" && EdgeReload.WifiPsk == "P@ss#\"\\word",
+			"WPA SSID/PSK with #, \" and \\ round-trips intact");
+		Expect (EdgeReload.nNetMode == bare_setup::NET_MODE_STATIC && EdgeReload.Gateway.empty (),
+			"Static IP with empty gateway round-trips cleanly");
+		Expect (EdgeReload.CpuCyclesRaw == "max",
+			"cycles=max still intact after reload");
+	}
+
 	// 5. Validators & keymap-to-ASCII
 	std::printf ("validadores y mapa de teclado ES/US\n");
 	Expect (bare_setup::IsValidIPv4 ("192.168.1.50") && !bare_setup::IsValidIPv4 ("192.168.1.256")

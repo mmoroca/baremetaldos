@@ -147,6 +147,12 @@ boolean s_bLastReasonValid = FALSE;
 // where the scheduler can keep serving it - it does not need to stop, it needs
 // to stop *working*, which is a different and much easier thing to guarantee.
 boolean s_bExiting = FALSE;
+// Set when the core itself requested shutdown (RETRO_ENVIRONMENT_SHUTDOWN,
+// e.g. user typed EXIT in DOS).  At that point start_dosbox() has already
+// returned from `try { control->StartUp(); }` and is parked in the trailing
+// switchThread() call at libretro.cpp:935 OUTSIDE the try/catch block —
+// throwing EmuThreadCanceled there would be uncaught and call std::terminate().
+boolean s_bCoreExited = FALSE;
 
 // Whose turn it is.  This is the part that took three boots to get right.
 //
@@ -326,6 +332,11 @@ void BareThreadBeginExit (void)
 	s_bExiting = TRUE;
 }
 
+void BareThreadNoteCoreExit (void)
+{
+	s_bCoreExited = TRUE;
+}
+
 boolean BareThreadExiting (void)
 {
 	return s_bExiting;
@@ -481,6 +492,15 @@ auto switchThread (const ThreadSwitchReason reason) -> ThreadSwitchReason
 		// condition variable that this scheduler cannot block on.
 		CScheduler::Get ()->Yield ();
 
+		// If the core itself already exited control->StartUp() (e.g. DOS EXIT),
+		// libretro.cpp:935 is outside the try/catch block: return cleanly so
+		// start_dosbox() finishes and emu_thread.join() succeeds without
+		// triggering std::terminate().
+		if (s_bCoreExited)
+		{
+			return reason;
+		}
+
 		throw EmuThreadCanceled ();
 	}
 
@@ -599,6 +619,20 @@ auto switchThread (const ThreadSwitchReason reason) -> ThreadSwitchReason
 		CScheduler::Get ()->Yield ();
 	}
 	while ((!s_bHandedOver || s_bHoldEmulator) && !s_bExiting);
+
+	// Woke up because shutdown started while we were parked: unwind right now
+	// instead of returning into DOSBox to run one more unwanted frame (unless
+	// the core already left control->StartUp() via DOS EXIT, in which case
+	// returning finishes start_dosbox() cleanly).
+	if (s_bExiting)
+	{
+		s_bEmulatorDriving = FALSE;
+		if (s_bCoreExited)
+		{
+			return reason;
+		}
+		throw EmuThreadCanceled ();
+	}
 
 	// NO tope here (see the .57 note below), but a count, so the frontend can
 	// tell "DOSBox is drawing faster than the display" from "DOSBox is

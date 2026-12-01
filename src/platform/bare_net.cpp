@@ -99,7 +99,7 @@ const char *BareNetDescribe (const TBootConfig *pConfig, unsigned nState,
 }
 
 const char *BareNetPanel (boolean bEnabled, boolean bRunning, boolean bLinkUp,
-			  const u8 *pAddress)
+			  const u8 *pAddress, boolean bStatic)
 {
 	static char Buffer[32];
 
@@ -118,7 +118,7 @@ const char *BareNetPanel (boolean bEnabled, boolean bRunning, boolean bLinkUp,
 		return Buffer;
 	}
 
-	if (bLinkUp)
+	if (bLinkUp && !bStatic)
 	{
 		return "  net DHCP...";
 	}

@@ -90,6 +90,6 @@ const char *BareNetDescribe (const TBootConfig *pConfig, unsigned nState,
 /// \brief Format the compact ASCII network field for the PetSis status panel.
 ///        Examples: "  net off", "  net ...", "  net DHCP...", "  net 192.168.5.66".
 const char *BareNetPanel (boolean bEnabled, boolean bRunning, boolean bLinkUp,
-			  const u8 *pAddress);
+			  const u8 *pAddress, boolean bStatic = FALSE);
 
 #endif

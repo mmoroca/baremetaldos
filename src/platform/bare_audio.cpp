@@ -42,6 +42,7 @@
 #include <circle/sound/i2ssoundbasedevice.h>
 #include <circle/sound/pwmsoundbasedevice.h>
 #include <circle/sound/soundbasedevice.h>
+#include <circle/timer.h>
 #include <circle/util.h>
 
 static const char FromAudio[] = "audio";
@@ -73,6 +74,37 @@ constexpr unsigned QueueMsecs = 120;
 // HDMI needs chunk sizes that are a multiple of 384 words (stereo samples).
 constexpr unsigned ChunkSize = 384 * 8;
 
+// Stop DMA asynchronously and wait (bounded) until IsActive() clears before
+// deleting the device.  Circle's CDMASoundBuffers destructor asserts that the
+// DMA state is neither Running nor Cancelled, so calling delete right after
+// Cancel() panics on PWM/I2S (and active HDMI) right before SD card flush.
+void StopAndDeleteDevice (CSoundBaseDevice *pDevice, const char *pName)
+{
+	if (pDevice == nullptr)
+	{
+		return;
+	}
+
+	pDevice->Cancel ();
+
+	const u64 nDeadline = BareMicros () + 250000ULL;
+	while (pDevice->IsActive () && BareMicros () < nDeadline)
+	{
+		CTimer::SimpleMsDelay (1);
+	}
+
+	if (!pDevice->IsActive ())
+	{
+		delete pDevice;
+	}
+	else
+	{
+		CLogger::Get ()->Write (FromAudio, LogWarning,
+					"%s: still active after cancel, skipping delete",
+					pName);
+	}
+}
+
 // Take the first device that can actually be started, not the first that can
 // be constructed.  An HDMI device on a display with no audio path constructs
 // happily and then never leaves silence, so the test has to be Start().
@@ -103,8 +135,7 @@ void TryDevice (CSoundBaseDevice *pDevice, const char *pName)
 	{
 		CLogger::Get ()->Write (FromAudio, LogWarning,
 					"%s: cannot start", pName);
-		pDevice->Cancel ();
-		delete pDevice;
+		StopAndDeleteDevice (pDevice, pName);
 		return;
 	}
 
@@ -142,20 +173,36 @@ boolean BareAudioInit (unsigned nSampleRate, CInterruptSystem *pInterrupt)
 	// To force the jack instead, move the PWM line above the HDMI line and
 	// rebuild; there is no runtime setting for it because there is nothing to
 	// query.
+	// Construct each fallback device lazily only if earlier ones failed:
+	// CPWMSoundBaseDevice and CI2SSoundBaseDevice configure GPIO pins and
+	// clocks in their constructors, so creating them when HDMI already won
+	// touches hardware we do not intend to use.
 #if BARE_AUDIO_DEVICE == 1
 	// Forced from the Makefile: make AUDIO_DEVICE=pwm.  There is no runtime
 	// switch because there is nothing to query: a display can announce audio
 	// it cannot play, and a jack can be empty.
 	TryDevice (new CPWMSoundBaseDevice (pInterrupt, nSampleRate, ChunkSize),
 		   "PWM (jack, forced)");
-	TryDevice (new CHDMISoundBaseDevice (pInterrupt, nSampleRate, ChunkSize), "HDMI");
-	TryDevice (new CI2SSoundBaseDevice (pInterrupt, nSampleRate, ChunkSize, FALSE), "I2S");
+	if (s_pSound == nullptr)
+	{
+		TryDevice (new CHDMISoundBaseDevice (pInterrupt, nSampleRate, ChunkSize), "HDMI");
+	}
+	if (s_pSound == nullptr)
+	{
+		TryDevice (new CI2SSoundBaseDevice (pInterrupt, nSampleRate, ChunkSize, FALSE), "I2S");
+	}
 #else
 	TryDevice (new CHDMISoundBaseDevice (pInterrupt, nSampleRate, ChunkSize),
 		   "HDMI");
-	TryDevice (new CPWMSoundBaseDevice (pInterrupt, nSampleRate, ChunkSize),
-		   "PWM (jack)");
-	TryDevice (new CI2SSoundBaseDevice (pInterrupt, nSampleRate, ChunkSize, FALSE), "I2S");
+	if (s_pSound == nullptr)
+	{
+		TryDevice (new CPWMSoundBaseDevice (pInterrupt, nSampleRate, ChunkSize),
+			   "PWM (jack)");
+	}
+	if (s_pSound == nullptr)
+	{
+		TryDevice (new CI2SSoundBaseDevice (pInterrupt, nSampleRate, ChunkSize, FALSE), "I2S");
+	}
 #endif
 
 	if (s_pSound == nullptr)
@@ -176,8 +223,7 @@ void BareAudioDeinit (void)
 {
 	if (s_pSound != nullptr)
 	{
-		s_pSound->Cancel ();
-		delete s_pSound;
+		StopAndDeleteDevice (s_pSound, s_pDeviceName);
 		s_pSound = nullptr;
 	}
 }
@@ -189,8 +235,9 @@ void BareAudioQueue (const s16 *pFrames, unsigned nFrames)
 		// Muted build.  Nothing to wait for and nothing to pace: the frame
 		// loop is responsible for running the emulator at real time, and a
 		// delay here made the emulator run at whatever fraction of speed the
-		// sound card would have imposed.
-		s_nDroppedFrames += nFrames;
+		// sound card would have imposed.  Count stereo samples (2 per frame)
+		// to match the active-device drop counter below.
+		s_nDroppedFrames += static_cast<u64> (nFrames) * 2;
 		return;
 	}
 
@@ -278,14 +325,19 @@ unsigned BareAudioQueueFrames (unsigned *pFree, unsigned *pSize)
 		return 0;
 	}
 
+	const unsigned nSize = s_pSound->GetQueueSizeFrames ();
+	// Circle's GetQueueFramesAvail() returns frames currently *queued* (occupied
+	// for playback), not free slots — invert against queue size to report free.
+	const unsigned nQueued = s_pSound->GetQueueFramesAvail ();
+
 	if (pFree != nullptr)
 	{
-		*pFree = s_pSound->GetQueueFramesAvail ();
+		*pFree = nSize > nQueued ? nSize - nQueued : 0;
 	}
 
 	if (pSize != nullptr)
 	{
-		*pSize = s_pSound->GetQueueSizeFrames ();
+		*pSize = nSize;
 	}
 
 	return 1;

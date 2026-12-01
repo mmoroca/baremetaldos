@@ -138,6 +138,11 @@ void ComputeDestination (unsigned nSrcWidth, unsigned nSrcHeight)
 		}
 	}
 
+	const unsigned nPrevX = s_nDstX;
+	const unsigned nPrevY = s_nDstY;
+	const unsigned nPrevW = s_nDstWidth;
+	const unsigned nPrevH = s_nDstHeight;
+
 	if (nDstW != 0)
 	{
 		s_nDstWidth = nDstW;

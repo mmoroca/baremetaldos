@@ -171,9 +171,33 @@ inline void ProcessReport (TState &State, uint8_t ucModifiers, const uint8_t Raw
 		OnLedChange (State.ucLEDs);
 	}
 
+	// Store deduplicated valid usages in LastKeys[] so a buggy keyboard
+	// reporting the same usage in two slots never emits two release events.
+	unsigned nOut = 0;
 	for (unsigned i = 0; i < 6; i++)
 	{
-		State.LastKeys[i] = RawKeys[i];
+		const uint8_t ucKey = RawKeys[i];
+		if (ucKey < USAGE_FIRST_KEY)
+		{
+			continue;
+		}
+		bool bSeen = false;
+		for (unsigned k = 0; k < nOut; k++)
+		{
+			if (State.LastKeys[k] == ucKey)
+			{
+				bSeen = true;
+				break;
+			}
+		}
+		if (!bSeen)
+		{
+			State.LastKeys[nOut++] = ucKey;
+		}
+	}
+	while (nOut < 6)
+	{
+		State.LastKeys[nOut++] = 0;
 	}
 }
 

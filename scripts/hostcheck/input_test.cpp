@@ -121,6 +121,23 @@ int main (void)
 			"clean release after rollover");
 	}
 
+	// 4. Duplicate usage in the same HID report must emit 1 press and 1 release.
+	std::printf ("duplicados en un mismo reporte HID\n");
+	{
+		Events.clear ();
+		const uint8_t DupA[6] = { 0x04, 0x04, 0, 0, 0, 0 };
+		Feed (0, DupA);
+		Expect (Events.size () == 1
+			&& !Events[0].bIsMod && Events[0].ucCode == 0x04 && Events[0].bDown,
+			"duplicate usage in one report emits exactly 1 press");
+
+		Events.clear ();
+		Feed (0, Empty);
+		Expect (Events.size () == 1
+			&& !Events[0].bIsMod && Events[0].ucCode == 0x04 && !Events[0].bDown,
+			"releasing duplicate usage emits exactly 1 release");
+	}
+
 	std::printf ("\n");
 	if (s_nFailures != 0)
 	{

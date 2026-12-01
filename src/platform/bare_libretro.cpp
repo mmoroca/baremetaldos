@@ -179,6 +179,19 @@ static void BareLogCallback (retro_log_level level, const char *fmt, ...)
 		return;
 	}
 
+	// dosbox-core's CoreOptions::operator[] (CoreOptions.cpp:31) logs this exact
+	// message at RETRO_LOG_ERROR whenever our BareEnvironment() intentionally
+	// returns false so dosbox.conf owns the setting (with dosbox_core_option_
+	// handling=disable).  Real option bugs (unknown key, null value, invalid
+	// value) and all dosbox.conf parser errors use distinct messages and pass
+	// through untouched.
+	static const char s_ExpectedGetVarPrefix[] =
+		"RETRO_ENVIRONMENT_GET_VARIABLE failed for core option ";
+	if (strncmp (buffer, s_ExpectedGetVarPrefix, sizeof s_ExpectedGetVarPrefix - 1) == 0)
+	{
+		return;
+	}
+
 	int circleLevel;
 	switch (level)
 	{
@@ -199,13 +212,9 @@ static void BareLogCallback (retro_log_level level, const char *fmt, ...)
 static void BareVideoRefresh (const void *data, unsigned width, unsigned height,
 			      size_t pitch)
 {
-	// A null data pointer means "duplicate the previous frame" in libretro.
-	// Our video backend keeps the frame it already has, so this is a no-op.
-	if (data == nullptr)
-	{
-		return;
-	}
-
+	// Pass null frames through to BareVideoPresent() too: a null data pointer
+	// means "duplicate the previous frame" in libretro, and BareVideoPresent()
+	// counts it in s_nDuplicatePresents without touching the framebuffer.
 	BareVideoPresent (static_cast<const u32 *> (data), width, height,
 			  static_cast<unsigned> (pitch));
 }
@@ -670,7 +679,8 @@ extern "C" void BareDeliverKey (unsigned nRetroKey, boolean bDown)
 		return;
 	}
 
-	if (!s_bCoreKeyboardCallbackSet || s_CoreKeyboardCallback.callback == nullptr)
+	if (s_bPaused || !s_bCoreKeyboardCallbackSet
+	    || s_CoreKeyboardCallback.callback == nullptr)
 	{
 		return;
 	}
@@ -747,31 +757,58 @@ extern "C" void BarePushMouse (int nDX, int nDY, u32 nButtons)
 // the documented libretro behaviour for an unsupported feature.
 // ---------------------------------------------------------------------------
 
+static void ApplySourceAspect (double fWant)
+{
+	// aspect_ratio is a double; turn it into a small fraction.  The core
+	// reports 4/3 for every mode that matters, and 1.0 for the ones that
+	// do not, so five candidates is plenty and keeps the arithmetic in the
+	// video layer in integers.
+	static const struct { unsigned nNum; unsigned nDen; } Aspects[] = {
+		{ 4, 3 }, { 16, 9 }, { 16, 10 }, { 5, 4 }, { 1, 1 },
+	};
+	if (fWant <= 0.5 || fWant >= 3.0)
+	{
+		return;
+	}
+
+	unsigned nBest = 0;
+	double fBestDiff = 1.0;
+	for (unsigned n = 0; n < sizeof Aspects / sizeof Aspects[0]; n++)
+	{
+		const double fThis = static_cast<double> (Aspects[n].nNum)
+				     / static_cast<double> (Aspects[n].nDen);
+		const double fDiff = fThis > fWant ? fThis - fWant : fWant - fThis;
+		if (fDiff < fBestDiff)
+		{
+			fBestDiff = fDiff;
+			nBest = n;
+		}
+	}
+
+	if (fBestDiff < 0.02)
+	{
+		BareVideoSetSourceAspect (Aspects[nBest].nNum, Aspects[nBest].nDen);
+	}
+}
+
 static bool BareEnvironment (unsigned cmd, void *data)
 {
 	switch (cmd)
 	{
 	case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
-	case RETRO_ENVIRONMENT_SET_GEOMETRY:
 	{
-		// The core telling us the rate it is running at (or the geometry it
-		// just switched to).  Answering "no" here - which is what this port
-		// used to do - is not harmless: with RUN_SYNC the core then returns
-		// from retro_run() once per *emulated* frame at that frame's rate, and
-		// the frame loop had no way to know whether that was 70 Hz or 50 Hz.
-		// It paced everything at 60, so a 70 Hz game ran at 70/60 = 1.17x
-		// speed on a 60 Hz screen... except slower, because the loop then
-		// waited.  Both symptoms - running too fast, and cycles not fixing it -
-		// come from that one mismatch: too fast
-		// because the emulated clock advances 70 times per 60 presented
-		// frames; not fixable with cycles because cycles change how much
-		// *work* fits in an emulated frame, not how many frames are run per
-		// second.
+		// The core telling us the rate it is running at and its geometry.
+		// Answering "no" here - which is what this port used to do - is not
+		// harmless: with RUN_SYNC the core then returns from retro_run() once
+		// per *emulated* frame at that frame's rate, and the frame loop had no
+		// way to know whether that was 70 Hz or 50 Hz.  It paced everything at
+		// 60, so a 70 Hz game ran at 70/60 = 1.17x speed on a 60 Hz screen...
+		// except slower, because the loop then waited.  Both symptoms - running
+		// too fast, and cycles not fixing it - come from that one mismatch.
 		//
-		// Only the timing is taken here.  The geometry is the core's business
-		// and it arrives with every frame anyway; the aspect ratio is the one
-		// number this port cannot derive (only the core knows what the VGA is
-		// doing), so it is passed on to the video layer.
+		// Only the timing and aspect ratio are taken here.  The pixel geometry
+		// arrives with every frame anyway; the aspect ratio is the one number
+		// this port cannot derive (only the core knows what the VGA is doing).
 		const retro_system_av_info *pInfo =
 			static_cast<const retro_system_av_info *> (data);
 		if (pInfo == nullptr)
@@ -780,38 +817,23 @@ static bool BareEnvironment (unsigned cmd, void *data)
 		}
 
 		BareVideoSetRefreshHz (pInfo->timing.fps);
+		ApplySourceAspect (pInfo->geometry.aspect_ratio);
+		return true;
+	}
 
-		// aspect_ratio is a double; turn it into a small fraction.  The core
-		// reports 4/3 for every mode that matters, and 1.0 for the ones that
-		// do not, so six candidates is plenty and keeps the arithmetic in the
-		// video layer in integers.
-		static const struct { unsigned nNum; unsigned nDen; } Aspects[] = {
-			{ 4, 3 }, { 16, 9 }, { 16, 10 }, { 5, 4 }, { 1, 1 },
-		};
-		double fWant = pInfo->geometry.aspect_ratio;
-		if (fWant > 0.5 && fWant < 3.0)
+	case RETRO_ENVIRONMENT_SET_GEOMETRY:
+	{
+		// SET_GEOMETRY passes `const retro_game_geometry *` (NO timing field).
+		// Sharing the SET_SYSTEM_AV_INFO case read `timing.fps` past the end of
+		// the struct.
+		const retro_game_geometry *pGeom =
+			static_cast<const retro_game_geometry *> (data);
+		if (pGeom == nullptr)
 		{
-			unsigned nBest = 0;
-			double fBestDiff = 1.0;
-			for (unsigned n = 0; n < sizeof Aspects / sizeof Aspects[0]; n++)
-			{
-				const double fThis = static_cast<double> (Aspects[n].nNum)
-						     / static_cast<double> (Aspects[n].nDen);
-				const double fDiff = fThis > fWant ? fThis - fWant : fWant - fThis;
-				if (fDiff < fBestDiff)
-				{
-					fBestDiff = fDiff;
-					nBest = n;
-				}
-			}
-
-			if (fBestDiff < 0.02)
-			{
-				BareVideoSetSourceAspect (Aspects[nBest].nNum,
-							  Aspects[nBest].nDen);
-			}
+			return false;
 		}
 
+		ApplySourceAspect (pGeom->aspect_ratio);
 		return true;
 	}
 
@@ -857,9 +879,15 @@ static bool BareEnvironment (unsigned cmd, void *data)
 		return true;
 
 	case RETRO_ENVIRONMENT_GET_PERF_INTERFACE:
-		// The core uses this for retro_ticks().  Giving it a real interface
-		// means its log timestamps and its internal frame timing work; it
-		// degrades gracefully if we say no, but there is no reason to.
+		// The core passes `retro_perf_callback *` (libretro.cpp:1134) and
+		// expects us to fill the struct in place.  The previous code cast
+		// `data` to `retro_perf_callback **` and overwrote `get_time_usec`
+		// with `&perf` (a .rodata address), causing a PXN fault whenever
+		// `perf_cb.get_time_usec()` was invoked (e.g. gamepad virtual keyboard).
+		if (data == nullptr)
+		{
+			return false;
+		}
 		{
 			// retro_time_t is int64_t and BareMicros() returns u64 (Circle's
 			// 64-bit clock counter), so the member gets a small adapter rather
@@ -875,8 +903,7 @@ static bool BareEnvironment (unsigned cmd, void *data)
 				nullptr,		// perf_stop
 				nullptr,		// perf_log
 			};
-			*static_cast<retro_perf_callback **> (data) =
-				const_cast<retro_perf_callback *> (&perf);
+			*static_cast<retro_perf_callback *> (data) = perf;
 		}
 		return true;
 
@@ -930,6 +957,7 @@ static bool BareEnvironment (unsigned cmd, void *data)
 		return true;		// accepted, nothing to do
 
 	case RETRO_ENVIRONMENT_SHUTDOWN:
+		BareThreadNoteCoreExit ();
 		s_bWantsExit = TRUE;
 		return true;
 

@@ -66,9 +66,10 @@ int Mount (void)
 // said the open had worked, so check-storage was green while the card was not.
 // A fake that is kinder than the thing it fakes is a test reporting its own
 // optimism; this one is not kinder any more.
-int Open (TFile *pFile, const char *pPath)
+int Open (TFile *pFile, const char *pPath, unsigned nMode)
 {
 	Stat.nOpens++;
+	Stat.nLastOpenMode = nMode;
 
 	if (pPath == nullptr)
 	{
@@ -90,7 +91,12 @@ int Open (TFile *pFile, const char *pPath)
 		return FR_NO_FILE;
 	}
 
+	// Model FatFs ff.c:3911: FA_MODIFIED is set when the file is created new
+	// OR opened with FA_CREATE_ALWAYS.  FA_OPEN_ALWAYS on an existing file
+	// leaves FA_MODIFIED=0 so f_sync() skips sync_fs() / CTRL_SYNC.
 	pFile->nHandle = 1;
+	pFile->bModified = (!Stat.bProbeExists) || ((nMode & HOST_FA_CREATE_ALWAYS) != 0);
+	Stat.bProbeExists = true;
 	return 0;
 }
 
@@ -105,6 +111,14 @@ int Sync (TFile *pFile)
 	}
 
 	Stat.nSyncs++;
+
+	if (!pFile->bModified)
+	{
+		// Matches FatFs ff.c:4233: returns FR_OK without touching the card!
+		return 0;
+	}
+
+	Stat.nDiskSyncs++;
 
 	return Stat.bSyncFails ? 1 : 0;
 }
@@ -226,11 +240,22 @@ static void TestProbePath (void)
 
 	// 2. And the fake now models that refusal, so the mistake cannot come back
 	//    quietly: this is the line the board's card actually answered.
-	fake::TFile File { 0 };
+	fake::TFile File { 0, false };
 	Expect (fake::Open (&File, "SD:") == FR_INVALID_NAME,
 		"el doble rechaza \"SD:\" como FatFs (aqui se cayo .65f)");
 
-	// 3. With the volume path, Flush would report it as Failed for that reason -
+	// 3. Boot #2+: even when SD:/boot.flush already exists on the card,
+	//    Flush() must still pass FA_CREATE_ALWAYS so FatFs sets FA_MODIFIED
+	//    and actually executes CTRL_SYNC instead of returning a silent no-op.
+	fake::Reset ();
+	fake::Stat.bProbeExists = true;
+	const TReport SecondBoot = Flush ();
+	Expect (SecondBoot.Result == TResult::Flushed
+		&& (fake::Stat.nLastOpenMode & HOST_FA_CREATE_ALWAYS) != 0
+		&& fake::Stat.nDiskSyncs == 1,
+		"en arranques posteriores FA_CREATE_ALWAYS fuerza FA_MODIFIED y CTRL_SYNC real");
+
+	// 4. With the volume path, Flush would report it as Failed for that reason -
 	//    the old behaviour, asserted so that "it fails" is not mistaken for "it
 	//    works" next time somebody reads this file.
 	Expect (strcmp (ResultName (FR_INVALID_NAME), "FR_INVALID_NAME") == 0,

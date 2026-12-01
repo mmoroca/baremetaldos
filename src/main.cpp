@@ -11,6 +11,7 @@
 // (at your option) any later version.
 //
 #include "kernel.h"
+#include "platform/bare_env.h"
 
 #include <circle/startup.h>
 
@@ -48,10 +49,12 @@ int main (void)
 
 	if (!Kernel.Initialize ())
 	{
-		// No Cleanup() on this path: tearing the frame buffer down blanks the
-		// display, and the status lines written by the failed initialisation
-		// are the only diagnostic there is once the emulator owns the screen.
-		// halt() leaves them where they are.
+		// Flush and close SD:/dosbox.log so FAIL: diagnostics reach the card
+		// even when boot stops here.  No Cleanup() on this path: tearing the
+		// frame buffer down blanks the display, and the status lines written
+		// by the failed initialisation are the only diagnostic there is once
+		// the emulator owns the screen.  halt() leaves them where they are.
+		BareLogClose ();
 		halt ();
 		return EXIT_HALT;
 	}

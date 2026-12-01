@@ -872,10 +872,11 @@ ficheros grandes parece rápido y cien ficheros de 4 KB no.
 | `F2` / `DEL` *(al arrancar)* | abrir la utilidad BM-DOS Setup |
 | `Ctrl+F1` *(en DOS)* | detener DOSBox y abrir BM-DOS Setup |
 | `PetSis` | rotar panel de estado (Básico / Rend.+Audio / Completo / Oculto) |
-| `Ctrl+Alt+PetSis` | reiniciar la placa |
+| `Ctrl+Alt+Del` | vaciar la tarjeta SD y reiniciar BM-DOS de forma segura |
+| `Ctrl+Alt+PetSis` | reinicio inmediato por hardware (emergencia) |
 | `Ctrl+F9` | apagar de forma segura; después se puede cortar la corriente |
 | `Alt+Pause` | pausar / reanudar la máquina emulada |
-| `Ctrl+F5` | captura de pantalla en `/DOSBOX/SHOTnnnn.BMP` |
+| `Ctrl+F5` | captura de pantalla en `/DOSBOX/SHOTnnnn.BMP` *(también en Setup y en el aviso de arranque)* |
 | `Ctrl+F11` / `Ctrl+F12` | ciclos emulados, 2000 por pulsación |
 
 Cortar la corriente **no** es una forma segura de parar la máquina: el FAT de la
@@ -1009,7 +1010,7 @@ Tres decisiones explican el resto:
    frames no caben mientras la imagen cambia, y baja sólo cuando el escalón
    inferior puede sostener la carga con holgura (`75 % × inferior/actual`).
 3. **Todo lo que se puede probar en un PC se prueba en un PC.** La compilación
-   tiene más de 600 comprobaciones en el anfitrión repartidas en 16 objetivos de
+   tiene cientos de comprobaciones en el anfitrión repartidas en 18 objetivos de
    `check-host`, contra dobles de Circle y FatFs, porque un check que necesita la
    placa es un check que se ejecuta dos veces por semana.
 
@@ -1021,14 +1022,16 @@ make check           # sólo rutas de inclusión y cabeceras
 make distclean       # borra build/ y third_party/ (conserva opt/)
 ```
 
-`check-host` ejecuta 16 objetivos:
+`check-host` ejecuta 18 objetivos:
 
 | Objetivo | Qué comprueba |
 |---|---|
 | `check-platform` | los símbolos que promete `bare_env.h` frente a los que definen los ficheros de plataforma |
 | `check-kernel` | que `kernel.cpp` y los módulos de plataforma compilen limpios contra dobles de Circle |
 | `check-bootconf` | el parser de `/boot.conf`, con ficheros que la gente escribe de verdad |
-| `check-logtee` | la copia con búfer del log a SD (`bare_logtee.cpp`) |
+| `check-setup` | lectura/escritura no destructiva de BM-DOS Setup, defaults, validadores y teclados (`bare_setup_cfg.h`) |
+| `check-input` | diferenciador de reportes USB HID, orden de modificadores, LEDs de bloqueo y rollover (`bare_hid_diff.h`) |
+| `check-logtee` | la copia con búfer del log a SD, reentrada y descarte (`bare_logtee.cpp`) |
 | `check-net` | selección Ethernet/WLAN, formato IPv4 y estados del panel (`bare_net.cpp`) |
 | `check-sdlnet` | la capa `SDL_net` UDP de IPX contra stubs en el anfitrión |
 | `check-scaling` | relación de aspecto y uso de pantalla del escalador, por modo |

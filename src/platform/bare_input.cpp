@@ -39,6 +39,7 @@
 #include <circle/input/mouse.h>
 #include <circle/logger.h>
 #include <circle/sched/scheduler.h>
+#include <circle/startup.h>
 #include <circle/usb/usbgamepad.h>
 #include <circle/usb/usbkeyboard.h>
 #include <circle/util.h>
@@ -178,19 +179,65 @@ unsigned ModifierMaskToRetro (u8 ucMask)
 boolean s_bLEDUpdatePending = FALSE;
 u8 s_ucPendingLEDs = 0;
 
-void FlushLEDUpdates (void)
+// Lock-free SPSC ring buffer between USB IRQ (KeyStatusHandler) and task level
+// (BareInputPoll).  Calling BareDeliverKey() directly from USB interrupt
+// context ran DOSBox keyboard handlers, CLogger, framebuffer updates and
+// hotkeys at IRQ level.  Only the emergency Ctrl+Alt+PetSis hardware reboot
+// stays in IRQ so a wedged main loop can still be reset.
+struct TKeyEvent
 {
-	if (!s_bLEDUpdatePending || s_pKeyboard == nullptr)
+	unsigned nRetroKey;
+	boolean  bDown;
+};
+
+constexpr unsigned KeyQueueSize = 64;		// power of two
+TKeyEvent s_KeyQueue[KeyQueueSize] = {};
+unsigned s_nKeyHead = 0;			// written by KeyStatusHandler (IRQ)
+unsigned s_nKeyTail = 0;			// written by BareInputPoll (task)
+
+void EnqueueKeyEvent (unsigned nRetroKey, boolean bDown)
+{
+	const unsigned nHead = __atomic_load_n (&s_nKeyHead, __ATOMIC_RELAXED);
+	const unsigned nNext = (nHead + 1u) & (KeyQueueSize - 1u);
+	if (nNext == __atomic_load_n (&s_nKeyTail, __ATOMIC_ACQUIRE))
 	{
 		return;
 	}
 
-	s_bLEDUpdatePending = FALSE;
-	s_pKeyboard->SetLEDs (s_ucPendingLEDs);
+	s_KeyQueue[nHead].nRetroKey = nRetroKey;
+	s_KeyQueue[nHead].bDown     = bDown;
+	__atomic_store_n (&s_nKeyHead, nNext, __ATOMIC_RELEASE);
+}
+
+void DrainKeyEvents (void)
+{
+	unsigned nTail = __atomic_load_n (&s_nKeyTail, __ATOMIC_RELAXED);
+	while (nTail != __atomic_load_n (&s_nKeyHead, __ATOMIC_ACQUIRE))
+	{
+		const TKeyEvent Ev = s_KeyQueue[nTail];
+		nTail = (nTail + 1u) & (KeyQueueSize - 1u);
+		__atomic_store_n (&s_nKeyTail, nTail, __ATOMIC_RELEASE);
+		BareDeliverKey (Ev.nRetroKey, Ev.bDown);
+	}
+}
+
+void FlushLEDUpdates (void)
+{
+	if (s_pKeyboard == nullptr
+	    || !__atomic_exchange_n (&s_bLEDUpdatePending, FALSE, __ATOMIC_ACQ_REL))
+	{
+		return;
+	}
+
+	const u8 ucLEDs = __atomic_load_n (&s_ucPendingLEDs, __ATOMIC_RELAXED);
+	s_pKeyboard->SetLEDs (ucLEDs);
 }
 
 void KeyStatusHandler (unsigned char ucModifiers, const unsigned char RawKeys[6])
 {
+	const bool bCtrl = (ucModifiers & (bare_hid::MOD_LCTRL | bare_hid::MOD_RCTRL)) != 0;
+	const bool bAlt  = (ucModifiers & (bare_hid::MOD_LALT  | bare_hid::MOD_RALT))  != 0;
+
 	bare_hid::ProcessReport (
 		s_HidState,
 		static_cast<u8> (ucModifiers),
@@ -199,19 +246,23 @@ void KeyStatusHandler (unsigned char ucModifiers, const unsigned char RawKeys[6]
 			const unsigned nRetroKey = ModifierMaskToRetro (ucMask);
 			if (nRetroKey != RETROK_UNKNOWN)
 			{
-				BareDeliverKey (nRetroKey, bDown ? TRUE : FALSE);
+				EnqueueKeyEvent (nRetroKey, bDown ? TRUE : FALSE);
 			}
 		},
-		[] (uint8_t ucUsage, bool bDown) {
+		[bCtrl, bAlt] (uint8_t ucUsage, bool bDown) {
 			const unsigned nRetroKey = UsageToRetro (ucUsage);
 			if (nRetroKey != RETROK_UNKNOWN)
 			{
-				BareDeliverKey (nRetroKey, bDown ? TRUE : FALSE);
+				if (nRetroKey == RETROK_SYSREQ && bDown && bCtrl && bAlt)
+				{
+					reboot ();
+				}
+				EnqueueKeyEvent (nRetroKey, bDown ? TRUE : FALSE);
 			}
 		},
 		[] (uint8_t ucLEDs) {
-			s_ucPendingLEDs = ucLEDs;
-			s_bLEDUpdatePending = TRUE;
+			__atomic_store_n (&s_ucPendingLEDs, ucLEDs, __ATOMIC_RELAXED);
+			__atomic_store_n (&s_bLEDUpdatePending, TRUE, __ATOMIC_RELEASE);
 		});
 }
 
@@ -219,10 +270,10 @@ void MouseStatusHandler (unsigned nButtons, int nDisplacementX, int nDisplacemen
 			 int nWheelMove)
 {
 	// Circle's button bits: 1 = left, 2 = right, 4 = middle (same as DOS).
-	s_nMouseButtons = nButtons;
+	__atomic_store_n (&s_nMouseButtons, nButtons, __ATOMIC_RELAXED);
 
-	s_nMouseDX += nDisplacementX;
-	s_nMouseDY += nDisplacementY;
+	__atomic_fetch_add (&s_nMouseDX, nDisplacementX, __ATOMIC_RELAXED);
+	__atomic_fetch_add (&s_nMouseDY, nDisplacementY, __ATOMIC_RELAXED);
 
 	// Wheel: DOSBox's mouse emulation reads the wheel as buttons 4 and 5 in
 	// the emulated mouse protocol only if int 33h's wheel API is enabled.
@@ -641,15 +692,17 @@ void BareInputPoll (void)
 	ScanMice ();
 	ScanGamepads ();
 
-	// LED writes happen here, not in the USB handler.
+	// Deliver queued USB keyboard events and LED writes at task level (never
+	// from inside USB IRQ).
+	DrainKeyEvents ();
 	FlushLEDUpdates ();
 
-	// Hand the accumulated mouse state to the core.  The core asks for it
-	// through input_cb() right after this returns, and clears our deltas as
-	// it reads them.
-	BarePushMouse (s_nMouseDX, s_nMouseDY, s_nMouseButtons);
-	s_nMouseDX = 0;
-	s_nMouseDY = 0;
+	// Hand the accumulated mouse state to the core using atomic exchanges so
+	// IRQ-side mouse reports arriving mid-poll are never lost.
+	const int nDX = __atomic_exchange_n (&s_nMouseDX, 0, __ATOMIC_RELAXED);
+	const int nDY = __atomic_exchange_n (&s_nMouseDY, 0, __ATOMIC_RELAXED);
+	const u32 nButtons = __atomic_load_n (&s_nMouseButtons, __ATOMIC_RELAXED);
+	BarePushMouse (nDX, nDY, nButtons);
 
 	// Give Circle's cooperative scheduler a chance to run the USB task.  This
 	// is what keeps the USB stack alive while the emulator is running: the

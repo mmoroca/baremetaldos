@@ -860,10 +860,11 @@ not.
 | `F2` / `DEL` *(at boot)* | open BM-DOS Setup Utility |
 | `Ctrl+F1` *(in DOS)* | stop DOSBox and open BM-DOS Setup Utility |
 | `PetSis` | cycle status panel (Basic / Perf+Audio / Full / Off) |
-| `Ctrl+Alt+PetSis` | reboot the board |
+| `Ctrl+Alt+Del` | flush SD card and reboot BM-DOS safely |
+| `Ctrl+Alt+PetSis` | immediate hardware reboot (emergency) |
 | `Ctrl+F9` | shut down safely, then power may be cut |
 | `Alt+Pause` | pause / resume the emulated machine |
-| `Ctrl+F5` | screenshot to `/DOSBOX/SHOTnnnn.BMP` |
+| `Ctrl+F5` | screenshot to `/DOSBOX/SHOTnnnn.BMP` *(also works in Setup and at the boot prompt)* |
 | `Ctrl+F11` / `Ctrl+F12` | emulated cycles, 2000 per press |
 
 Pulling the power is **not** a safe way to stop the machine: FAT on the card and
@@ -995,7 +996,7 @@ Three decisions shape the rest:
    do not fit while the picture is changing, and steps down only when the lower
    clock can sustain the current load comfortably (`75 % × lower/current`).
 3. **Everything that can be tested on a PC is tested on a PC.** The build has
-   more than 600 host assertions across 16 `check-host` targets, against stand-ins
+   hundreds of host assertions across 18 `check-host` targets, against stand-ins
    for Circle and FatFs, because a check that needs the board is a check that runs
    twice a week.
 
@@ -1007,14 +1008,16 @@ make check           # include paths and headers only
 make distclean       # remove build/ and third_party/ (keeps opt/)
 ```
 
-`check-host` runs 16 targets:
+`check-host` runs 18 targets:
 
 | Target | What it checks |
 |---|---|
 | `check-platform` | the symbols `bare_env.h` promises against the ones the platform files define |
 | `check-kernel` | `kernel.cpp` and platform files compile cleanly against Circle stand-ins |
 | `check-bootconf` | the `/boot.conf` parser, on files people actually write |
-| `check-logtee` | the buffered SD log mirror (`bare_logtee.cpp`) |
+| `check-setup` | BM-DOS Setup non-destructive config parser/writers, defaults, validators and keymaps (`bare_setup_cfg.h`) |
+| `check-input` | USB HID boot-keyboard report differ, modifier ordering, lock-key LEDs and rollover (`bare_hid_diff.h`) |
+| `check-logtee` | the buffered SD log mirror, re-entrancy and discard (`bare_logtee.cpp`) |
 | `check-net` | Ethernet/WLAN device selection, IPv4 formatting and panel states (`bare_net.cpp`) |
 | `check-sdlnet` | the IPX-over-UDP `SDL_net` shim against host sockets/stubs |
 | `check-scaling` | aspect ratio and screen usage of the scaler, per mode |

@@ -91,6 +91,7 @@ void BareCoreRunFrame (void);
 ///
 /// One way only: there is no "resume", because the only caller is a shutdown.
 void    BareThreadBeginExit (void);
+void    BareThreadNoteCoreExit (void);
 boolean BareThreadExiting (void);
 
 /// \brief Did the core ask to quit ("exit" in DOS, E_Exit, panic)?
@@ -687,5 +688,10 @@ void BareLogFlush (void);
 
 /// \brief Detach the file tee from CLogger, flush and close the log file.
 void BareLogClose (void);
+
+/// \brief Close and remove the current boot's log file without flushing it
+///        (keeps any rotated .bak from the previous boot intact when Setup
+///        switches boot_log = off).
+void BareLogDiscard (void);
 
 #endif

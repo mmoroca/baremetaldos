@@ -57,7 +57,8 @@ constexpr unsigned RESOLUTION_COUNT = sizeof RESOLUTIONS / sizeof RESOLUTIONS[0]
 constexpr const char *BOOT_LOGS[] = { "off", "quiet", "auto" };
 constexpr unsigned BOOT_LOG_COUNT = sizeof BOOT_LOGS / sizeof BOOT_LOGS[0];
 
-constexpr const char *KEYMAPS[] = { "es", "us", "uk", "de", "fr", "it", "pt" };
+// Circle provides keymap_{de,dv,es,fr,it,uk,us}.h (no Portuguese keymap).
+constexpr const char *KEYMAPS[] = { "es", "us", "uk", "de", "fr", "it" };
 constexpr unsigned KEYMAP_COUNT = sizeof KEYMAPS / sizeof KEYMAPS[0];
 
 constexpr unsigned CPU_MAX_OPTIONS[] = { 0, 1200, 1500, 1800, 2000 };
@@ -77,7 +78,8 @@ constexpr unsigned CYCLES_STEP = 2000;
 constexpr unsigned CYCLE_STEPS[] = { 500, 1000, 2000, 5000 };
 constexpr unsigned CYCLE_STEP_COUNT = sizeof CYCLE_STEPS / sizeof CYCLE_STEPS[0];
 
-constexpr unsigned MEM_SIZES[] = { 4, 8, 16, 32, 64 };
+// DOSBox clamps memsize to MAX_MEMORY - 1 = 63 MB (hardware/memory.cpp:561).
+constexpr unsigned MEM_SIZES[] = { 4, 8, 16, 32, 63 };
 constexpr unsigned MEM_SIZE_COUNT = sizeof MEM_SIZES / sizeof MEM_SIZES[0];
 
 constexpr const char *MACHINES[] =
@@ -149,6 +151,7 @@ struct TConfig
 	unsigned nHeight = 720;
 	bool bDisableOverscan = true;
 	unsigned nBootLog = 0;		// 0=off, 1=quiet, 2=auto
+	unsigned nCmdlineLogLevel = 4;	// loglevel= read from cmdline.txt
 	std::string Keymap = "es";
 	unsigned nCPUMaxMHz = 0;
 	unsigned nSocMaxTemp = 75;
@@ -156,6 +159,7 @@ struct TConfig
 	// Hardware (CPU & Memory)
 	std::string CpuCore = "dynamic";
 	unsigned nCpuCycles = 24000;
+	std::string CpuCyclesRaw;	// non-empty preserves "max"/"auto"/etc. verbatim
 	unsigned nCycleStep = 2000;
 	unsigned nMemSizeMB = 16;
 	bool bXms = true;
@@ -596,6 +600,21 @@ inline bool HasWifiFirmware (const char *pDir)
 // Loaders
 // ---------------------------------------------------------------------------
 
+inline std::string EscapeWpaValue (const std::string &Val)
+{
+	std::string Out;
+	Out.reserve (Val.size ());
+	for (char c : Val)
+	{
+		if (c == '\\' || c == '"')
+		{
+			Out += '\\';
+		}
+		Out += c;
+	}
+	return Out;
+}
+
 inline void ParseWpaFile (const char *pPath, std::string &Country,
 			  std::string &Ssid, std::string &Psk)
 {
@@ -605,24 +624,73 @@ inline void ParseWpaFile (const char *pPath, std::string &Country,
 		return;
 	}
 
-	auto StripQuotes = [] (const std::string &Val) -> std::string {
-		std::string T = TrimCopy (Val);
-		if (T.size () >= 2 && T.front () == '"' && T.back () == '"')
+	// Strip '#' comments ONLY outside double quotes (respecting \" and \\)
+	// so Wi-Fi SSIDs and passwords containing '#' are never truncated.
+	auto StripCommentQuoteAware = [] (const std::string &Raw) -> std::string {
+		bool bInQuotes = false;
+		bool bEsc = false;
+		for (size_t i = 0; i < Raw.size (); i++)
 		{
-			return T.substr (1, T.size () - 2);
+			const char c = Raw[i];
+			if (bEsc)
+			{
+				bEsc = false;
+				continue;
+			}
+			if (c == '\\' && bInQuotes)
+			{
+				bEsc = true;
+				continue;
+			}
+			if (c == '"')
+			{
+				bInQuotes = !bInQuotes;
+				continue;
+			}
+			if (c == '#' && !bInQuotes)
+			{
+				return Raw.substr (0, i);
+			}
 		}
-		return T;
+		return Raw;
+	};
+
+	auto UnquoteWpa = [] (const std::string &Val) -> std::string {
+		const std::string T = TrimCopy (Val);
+		if (T.size () < 2 || T.front () != '"' || T.back () != '"')
+		{
+			return T;
+		}
+		std::string Out;
+		Out.reserve (T.size () - 2);
+		bool bEsc = false;
+		for (size_t i = 1; i + 1 < T.size (); i++)
+		{
+			const char c = T[i];
+			if (bEsc)
+			{
+				Out += c;
+				bEsc = false;
+			}
+			else if (c == '\\')
+			{
+				bEsc = true;
+			}
+			else
+			{
+				Out += c;
+			}
+		}
+		if (bEsc)
+		{
+			Out += '\\';
+		}
+		return Out;
 	};
 
 	for (const std::string &Raw : Lines)
 	{
-		std::string Line = Raw;
-		const size_t nHash = Line.find ('#');
-		if (nHash != std::string::npos)
-		{
-			Line.erase (nHash);
-		}
-		Line = TrimCopy (Line);
+		const std::string Line = TrimCopy (StripCommentQuoteAware (Raw));
 		const size_t nEq = Line.find ('=');
 		if (nEq == std::string::npos)
 		{
@@ -636,11 +704,11 @@ inline void ParseWpaFile (const char *pPath, std::string &Country,
 		}
 		else if (Key == "ssid")
 		{
-			Ssid = StripQuotes (Val);
+			Ssid = UnquoteWpa (Val);
 		}
 		else if (Key == "psk")
 		{
-			Psk = StripQuotes (Val);
+			Psk = UnquoteWpa (Val);
 		}
 	}
 }
@@ -658,6 +726,7 @@ inline void LoadAll (const TPaths &Paths, TConfig &Cfg,
 		std::vector<std::string> Lines;
 		bool bNetOff = false;
 		bool bHaveIP = false;
+		bool bHaveGateway = false;
 		if (ReadFileLines (Paths.pBootConf, Lines))
 		{
 			for (const std::string &Raw : Lines)
@@ -719,11 +788,19 @@ inline void LoadAll (const TPaths &Paths, TConfig &Cfg,
 				else if (Key == "gateway" && IsValidIPv4 (Val))
 				{
 					Cfg.Gateway = Val;
+					bHaveGateway = true;
 				}
 			}
 		}
 		if (bNetOff)      Cfg.nNetMode = NET_MODE_OFF;
-		else if (bHaveIP) Cfg.nNetMode = NET_MODE_STATIC;
+		else if (bHaveIP)
+		{
+			Cfg.nNetMode = NET_MODE_STATIC;
+			if (!bHaveGateway)
+			{
+				Cfg.Gateway.clear ();
+			}
+		}
 		else              Cfg.nNetMode = NET_MODE_DHCP;
 	}
 
@@ -775,6 +852,14 @@ inline void LoadAll (const TPaths &Paths, TConfig &Cfg,
 						else if (Key == "keymap" && !Val.empty () && Val.size () <= 4)
 						{
 							Cfg.Keymap = ToLowerCopy (Val);
+						}
+						else if (Key == "loglevel")
+						{
+							unsigned v = 4;
+							if (std::sscanf (Val.c_str (), "%u", &v) == 1 && v <= 4)
+							{
+								Cfg.nCmdlineLogLevel = v;
+							}
 						}
 						else if (Key == "socmaxtemp")
 						{
@@ -883,7 +968,7 @@ inline void LoadAll (const TPaths &Paths, TConfig &Cfg,
 						unsigned v = 0;
 						if (std::sscanf (Val.c_str (), "%u", &v) == 1 && v >= 1 && v <= 64)
 						{
-							Cfg.nMemSizeMB = v;
+							Cfg.nMemSizeMB = v > 63 ? 63 : v;
 						}
 					}
 					else if (Key == "machine" && !Val.empty ())
@@ -907,7 +992,13 @@ inline void LoadAll (const TPaths &Paths, TConfig &Cfg,
 							if (v >= 1000 && v <= 100000)
 							{
 								Cfg.nCpuCycles = v;
+								Cfg.CpuCyclesRaw.clear ();
 							}
+						}
+						else if (!Val.empty ())
+						{
+							// Preserve non-numeric modes like "max" or "auto" verbatim.
+							Cfg.CpuCyclesRaw = Val;
 						}
 					}
 					else if (Key == "cycleup")
@@ -1079,9 +1170,13 @@ inline TDiff ComputeDiff (const TConfig &A, const TConfig &B)
 		       || (B.nNetMode == NET_MODE_STATIC
 			   && (A.IP != B.IP || A.Netmask != B.Netmask || A.Gateway != B.Gateway)));
 
+	// Also update cmdline.txt if the user enabled boot_log (quiet/auto) while
+	// cmdline.txt still had loglevel < 3 (which would filter out all LogNotice
+	// lines before they reach SD:/dosbox.log).
 	D.bCmdline = (A.nWidth != B.nWidth || A.nHeight != B.nHeight
 		      || !EqualsIgnoreCase (A.Keymap, B.Keymap)
-		      || A.nSocMaxTemp != B.nSocMaxTemp);
+		      || A.nSocMaxTemp != B.nSocMaxTemp
+		      || (B.nBootLog != 0 && B.nCmdlineLogLevel < 3));
 
 	D.bConfigTxt = (A.bDisableOverscan != B.bDisableOverscan);
 
@@ -1091,6 +1186,7 @@ inline TDiff ComputeDiff (const TConfig &A, const TConfig &B)
 	D.bDosboxConf = (D.bAutoexec
 			 || A.CpuCore != B.CpuCore
 			 || A.nCpuCycles != B.nCpuCycles
+			 || A.CpuCyclesRaw != B.CpuCyclesRaw
 			 || A.nCycleStep != B.nCycleStep
 			 || A.nMemSizeMB != B.nMemSizeMB
 			 || A.bXms != B.bXms || A.bEms != B.bEms || A.bUmb != B.bUmb
@@ -1164,7 +1260,8 @@ inline bool SaveConfigTxt (const char *pPath, bool bDisableOverscan)
 }
 
 inline bool SaveCmdlineTxt (const char *pPath, unsigned nWidth, unsigned nHeight,
-			    const std::string &Keymap, unsigned nSocMaxTemp)
+			    const std::string &Keymap, unsigned nSocMaxTemp,
+			    unsigned nBootLog = 0)
 {
 	std::vector<std::string> Lines;
 	ReadFileLines (pPath, Lines);
@@ -1213,6 +1310,31 @@ inline bool SaveCmdlineTxt (const char *pPath, unsigned nWidth, unsigned nHeight
 		}
 		Tokens.push_back (NewTok);
 	};
+
+	// When boot_log is enabled (quiet/auto), ensure Circle's loglevel is at
+	// least 3 (LogNotice) by promoting loglevel < 3 (or missing) to loglevel=4
+	// so SD:/dosbox.log receives all BM-DOS status, governor, audio and pace lines.
+	if (nBootLog != 0)
+	{
+		bool bFoundLL = false;
+		for (std::string &Tok : Tokens)
+		{
+			if (Tok.size () >= 9 && Tok.compare (0, 9, "loglevel=") == 0)
+			{
+				bFoundLL = true;
+				unsigned nCurLL = 4;
+				if (std::sscanf (Tok.c_str () + 9, "%u", &nCurLL) == 1 && nCurLL < 3)
+				{
+					Tok = "loglevel=4";
+				}
+				break;
+			}
+		}
+		if (!bFoundLL)
+		{
+			Tokens.push_back ("loglevel=4");
+		}
+	}
 
 	SetToken ("keymap=", TokKm);
 	SetToken ("width=", BufW);
@@ -1309,7 +1431,7 @@ inline bool SaveBootConf (const char *pPath, const TConfig &Cfg)
 		}
 		else if (Key == "gateway")
 		{
-			if (Cfg.nNetMode == NET_MODE_STATIC)
+			if (Cfg.nNetMode == NET_MODE_STATIC && !Cfg.Gateway.empty ())
 			{
 				Raw = "gateway = " + Cfg.Gateway;
 				bDoneGw = true;
@@ -1328,7 +1450,10 @@ inline bool SaveBootConf (const char *pPath, const TConfig &Cfg)
 	{
 		if (!bDoneIP)   Lines.push_back ("ip = " + Cfg.IP);
 		if (!bDoneMask) Lines.push_back ("netmask = " + Cfg.Netmask);
-		if (!bDoneGw)   Lines.push_back ("gateway = " + Cfg.Gateway);
+		if (!bDoneGw && !Cfg.Gateway.empty ())
+		{
+			Lines.push_back ("gateway = " + Cfg.Gateway);
+		}
 	}
 	if (!bDoneCpu)  Lines.push_back (std::string ("cpu_max_mhz = ") + BufCpu);
 
@@ -1354,13 +1479,16 @@ inline bool SaveDosboxConf (const char *pPath, const TConfig &Cfg, bool bRewrite
 	std::snprintf (BufCyc, sizeof BufCyc, "fixed %u", Cfg.nCpuCycles);
 	std::snprintf (BufStep, sizeof BufStep, "%u", Cfg.nCycleStep);
 
+	const std::string CyclesVal = Cfg.CpuCyclesRaw.empty ()
+				    ? std::string (BufCyc)
+				    : Cfg.CpuCyclesRaw;
 	const bool bHaveMidi = !Cfg.SoundFont.empty ();
 
 	std::vector<TIniKV> Entries = {
 		{ "dosbox",   "memsize",      BufMem,                             false, false },
 		{ "dosbox",   "machine",      Cfg.Machine,                        false, false },
 		{ "cpu",      "core",         Cfg.CpuCore,                        false, false },
-		{ "cpu",      "cycles",       BufCyc,                             false, false },
+		{ "cpu",      "cycles",       CyclesVal,                          false, false },
 		{ "cpu",      "cycleup",      BufStep,                            false, false },
 		{ "cpu",      "cycledown",    BufStep,                            false, false },
 		{ "dos",      "xms",          Cfg.bXms ? "true" : "false",        false, false },
@@ -1612,14 +1740,14 @@ inline bool SaveWpaSupplicant (const char *pWpaPath, const char *pDisabledPath,
 	Lines.push_back ("# wpa_supplicant.conf - generated by BM-DOS Setup");
 	Lines.push_back ("country=" + CC);
 	Lines.push_back ("network={");
-	Lines.push_back ("    ssid=\"" + Ssid + "\"");
+	Lines.push_back ("    ssid=\"" + EscapeWpaValue (Ssid) + "\"");
 	if (Psk.empty ())
 	{
 		Lines.push_back ("    key_mgmt=NONE");
 	}
 	else
 	{
-		Lines.push_back ("    psk=\"" + Psk + "\"");
+		Lines.push_back ("    psk=\"" + EscapeWpaValue (Psk) + "\"");
 	}
 	Lines.push_back ("}");
 
@@ -1658,7 +1786,7 @@ inline bool SaveModified (const TPaths &Paths, const TConfig &Orig,
 	if (D.bCmdline)
 	{
 		Note ("cmdline.txt", SaveCmdlineTxt (Paths.pCmdline, Cur.nWidth, Cur.nHeight,
-						     Cur.Keymap, Cur.nSocMaxTemp));
+						     Cur.Keymap, Cur.nSocMaxTemp, Cur.nBootLog));
 	}
 	if (D.bBootConf)
 	{
@@ -1694,8 +1822,10 @@ inline void ApplyOptimizedDefaults (TConfig &Cfg, const char *pBoardName)
 		Cfg.nHeight = 480;
 		Cfg.nCpuCycles = 16000;
 	}
-	else if (Board.find ("pi 5") != std::string::npos)
+	else if (Board.find ("pi 5") != std::string::npos
+		 || Board.find ("cm5") != std::string::npos)
 	{
+		// Pi 5 / Pi 500 / CM5 / CM5L
 		Cfg.nWidth = 1280;
 		Cfg.nHeight = 720;
 		Cfg.nCpuCycles = 40000;
@@ -1714,6 +1844,7 @@ inline void ApplyOptimizedDefaults (TConfig &Cfg, const char *pBoardName)
 	Cfg.nSocMaxTemp = 75;
 
 	Cfg.CpuCore = "dynamic";
+	Cfg.CpuCyclesRaw.clear ();
 	Cfg.nCycleStep = 2000;
 	Cfg.nMemSizeMB = 16;
 	Cfg.bXms = true;

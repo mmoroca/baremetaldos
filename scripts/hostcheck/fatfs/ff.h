@@ -51,14 +51,13 @@ typedef enum
 	FR_INVALID_PARAMETER,
 } FRESULT;
 
-// The four mode bits bare_storage.h uses.  FA_OPEN_ALWAYS is 0x10 in FatFs
-// (R0.13+): it creates the file when it is missing and opens it when it is not,
-// which is what makes the flush probe work on a fresh card and on every boot
-// after.  Copying the value wrong would be a probe that only ever works on a
-// card that already has the file, so it is the real FatFs number.
+// Mode bits used by bare_storage.h (copied verbatim from Circle's addon/fatfs/ff.h).
+// FA_CREATE_ALWAYS (0x08) sets FA_MODIFIED even when SD:/boot.flush already
+// exists so f_sync() actually issues sync_fs() + CTRL_SYNC on boot #2+.
 #define FA_READ			0x01
 #define FA_WRITE		0x02
 #define FA_OPEN_EXISTING	0x00
+#define FA_CREATE_ALWAYS	0x08
 #define FA_OPEN_ALWAYS		0x10
 
 typedef struct

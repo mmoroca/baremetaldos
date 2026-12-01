@@ -134,25 +134,36 @@ enum FRESULT
 // that a mistake in the real path has to be made twice to get past the test.
 // ---------------------------------------------------------------------------
 
+// Host-side mirrors of the two FatFs open modes that matter here:
+// FA_OPEN_ALWAYS leaves FA_MODIFIED=0 on an existing file (so f_sync becomes a
+// no-op after the first boot), whereas FA_CREATE_ALWAYS sets FA_MODIFIED
+// unconditionally (ff.c:3911) so f_sync always runs sync_fs() + CTRL_SYNC.
+constexpr unsigned HOST_FA_WRITE         = 0x02;
+constexpr unsigned HOST_FA_CREATE_ALWAYS = 0x08;
+constexpr unsigned HOST_FA_OPEN_ALWAYS   = 0x10;
+
 namespace fake
 {
-	struct TFile { int nHandle; };
+	struct TFile { int nHandle; bool bModified; };
 	struct TStat
 	{
 		unsigned nFlushes;	///< fflush() calls
 		unsigned nOpens;
 		unsigned nSyncs;
+		unsigned nDiskSyncs;	///< real CTRL_SYNC calls (only when FA_MODIFIED is set)
 		unsigned nCloses;
 		bool bMountFails;
 		bool bOpenFails;
 		bool bSyncFails;
+		bool bProbeExists;	///< models boot #2+ where SD:/boot.flush already exists
+		unsigned nLastOpenMode;
 		char LastPath[64];	///< the path Flush() asked for, for the test to read
 	};
 
 	extern TStat Stat;
 
 	int  Mount ();		///< 0 = FR_OK
-	int  Open (TFile *pFile, const char *pPath);
+	int  Open (TFile *pFile, const char *pPath, unsigned nMode = HOST_FA_CREATE_ALWAYS | HOST_FA_WRITE);
 	int  Sync (TFile *pFile);
 	int  Close (TFile *pFile);
 	void Reset ();
@@ -200,8 +211,8 @@ inline TReport Flush (void)
 
 	fake::Stat.nFlushes++;
 
-	fake::TFile File { 0 };
-	const int nOpen = fake::Open (&File, ProbePath);
+	fake::TFile File { 0, false };
+	const int nOpen = fake::Open (&File, ProbePath, HOST_FA_CREATE_ALWAYS | HOST_FA_WRITE);
 	if (nOpen != 0)
 	{
 		return { TResult::Failed, TWhy::Open, static_cast<int> (nOpen) };
@@ -271,11 +282,13 @@ inline TReport Flush (void)
 	// rejected, so this mistake has to be made twice to get past check-storage.
 	//
 	// The fix is the probe file below: FATFS has no volume-level flush, so a
-	// *real file object* on the volume is opened instead.  FA_OPEN_ALWAYS creates
-	// it when it is missing and opens it when it is there, which is what makes
-	// this work on the first boot after a fresh flash and on every boot after.
+	// *real file object* on the volume is opened instead.  FA_CREATE_ALWAYS
+	// (NOT FA_OPEN_ALWAYS) is required: in FatFs ff.c:3911 only FA_CREATE_ALWAYS
+	// sets FA_MODIFIED when the probe file already exists on boot #2+, and
+	// f_sync() (ff.c:4233) skips sync_fs() / disk_ioctl(CTRL_SYNC) completely
+	// when FA_MODIFIED is 0.
 	FIL File;
-	const FRESULT nOpen = f_open (&File, ProbePath, FA_OPEN_ALWAYS | FA_WRITE);
+	const FRESULT nOpen = f_open (&File, ProbePath, FA_CREATE_ALWAYS | FA_WRITE);
 	if (nOpen != FR_OK)
 	{
 		// No file object, no f_sync, so no flush - and the honest answer is

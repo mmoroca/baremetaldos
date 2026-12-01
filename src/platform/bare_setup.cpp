@@ -441,8 +441,8 @@ static std::vector<TMenuItem> BuildTabItems (const TSetupState &S)
 			 "auto: JIT in protected mode only.\n"
 			 "normal: portable interpreter.");
 		AddItem (ITEM_CYCLES, ID_CPU_CYCLES, "CPU Cycles",
-			 FormatUnsigned (C.nCpuCycles),
-			 "Fixed emulated speed (+/- in steps of 2000).\n\n"
+			 C.CpuCyclesRaw.empty () ? FormatUnsigned (C.nCpuCycles) : C.CpuCyclesRaw,
+			 "Fixed emulated speed (+/- in steps of 2000; preserves custom max/auto until stepped).\n\n"
 			 "Pi 3: 14000-20000\nPi 4/400: 24000\nPi 5: 36000-60000.");
 		AddItem (ITEM_ENUM, ID_CYCLE_STEP, "Cycle Step (F11/F12)",
 			 FormatUnsigned (C.nCycleStep),
@@ -471,8 +471,8 @@ static std::vector<TMenuItem> BuildTabItems (const TSetupState &S)
 			 "vgaonly/ega/cga/tandy/hercules: older adapters.");
 		AddItem (ITEM_ENUM, ID_JOYSTICK, "Joystick",
 			 C.Joystick,
-			 "Emulated DOS game port mode for USB gamepads.\n"
-			 "none: disabled.\nauto / 2axis / 4axis: enable game port.");
+			 "Initial DOS game port mode in dosbox.conf.\n"
+			 "Note: a connected USB gamepad automatically enables the 2-axis game port at runtime.");
 		AddHeader ("Sound & MIDI (dosbox.conf)");
 		AddItem (ITEM_ENUM, ID_SBTYPE, "Sound Blaster",
 			 C.SbType,
@@ -936,6 +936,7 @@ static bool RunConfirmDialog (const TCanvas &Base, TKeyRepeat &Rep,
 			      const char *pTitle, const char *pMessage,
 			      bool bDefaultYes = true)
 {
+	Rep = TKeyRepeat {};
 	bool bYes = bDefaultYes;
 	constexpr unsigned W = 50;
 	constexpr unsigned H = 9;
@@ -967,14 +968,17 @@ static bool RunConfirmDialog (const TCanvas &Base, TKeyRepeat &Rep,
 		}
 		else if (nKey == RETROK_y)
 		{
+			Rep = TKeyRepeat {};
 			return true;
 		}
 		else if (nKey == RETROK_n || nKey == RETROK_ESCAPE)
 		{
+			Rep = TKeyRepeat {};
 			return false;
 		}
 		else if (nKey == RETROK_RETURN || nKey == RETROK_KP_ENTER || nKey == RETROK_SPACE)
 		{
+			Rep = TKeyRepeat {};
 			return bYes;
 		}
 	}
@@ -984,6 +988,7 @@ static int RunChoiceDialog (const TCanvas &Base, TKeyRepeat &Rep,
 			    const char *pTitle, const std::vector<std::string> &Options,
 			    unsigned nCurrent)
 {
+	Rep = TKeyRepeat {};
 	if (Options.empty ())
 	{
 		return -1;
@@ -1039,10 +1044,12 @@ static int RunChoiceDialog (const TCanvas &Base, TKeyRepeat &Rep,
 		}
 		else if (nKey == RETROK_RETURN || nKey == RETROK_KP_ENTER)
 		{
+			Rep = TKeyRepeat {};
 			return static_cast<int> (nSel);
 		}
 		else if (nKey == RETROK_ESCAPE)
 		{
+			Rep = TKeyRepeat {};
 			return -1;
 		}
 	}
@@ -1052,6 +1059,7 @@ enum ETextValidate
 {
 	VAL_ANY = 0,
 	VAL_IPV4,
+	VAL_IPV4_OPT,
 	VAL_COUNTRY,
 };
 
@@ -1060,6 +1068,7 @@ static bool RunTextDialog (const TCanvas &Base, TKeyRepeat &Rep,
 			   unsigned nMaxLen, const std::string &Keymap,
 			   ETextValidate Validate)
 {
+	Rep = TKeyRepeat {};
 	std::string Buf = Value;
 	if (Buf.size () > nMaxLen)
 	{
@@ -1121,6 +1130,7 @@ static bool RunTextDialog (const TCanvas &Base, TKeyRepeat &Rep,
 
 		if (nKey == RETROK_ESCAPE)
 		{
+			Rep = TKeyRepeat {};
 			return false;
 		}
 		if (nKey == RETROK_RETURN || nKey == RETROK_KP_ENTER)
@@ -1131,13 +1141,19 @@ static bool RunTextDialog (const TCanvas &Base, TKeyRepeat &Rep,
 				ErrorMsg = "Invalid IPv4 address (example: 192.168.1.50)";
 				continue;
 			}
+			if (Validate == VAL_IPV4_OPT && !Trimmed.empty () && !IsValidIPv4 (Trimmed))
+			{
+				ErrorMsg = "Leave empty or enter IPv4 (example: 192.168.1.1)";
+				continue;
+			}
 			if (Validate == VAL_COUNTRY && !IsValidCountry (Trimmed))
 			{
 				ErrorMsg = "Enter a 2-letter country code (example: ES, US)";
 				continue;
 			}
 			Value = (Validate == VAL_COUNTRY) ? ToUpperCopy (Trimmed)
-			      : (Validate == VAL_IPV4 ? Trimmed : Buf);
+			      : ((Validate == VAL_IPV4 || Validate == VAL_IPV4_OPT) ? Trimmed : Buf);
+			Rep = TKeyRepeat {};
 			return true;
 		}
 		if (nKey == RETROK_LEFT)
@@ -1272,6 +1288,7 @@ static void StepItem (TSetupState &S, const TMenuItem &It, int nDir)
 		if (nNext < static_cast<int> (CYCLES_MIN)) nNext = static_cast<int> (CYCLES_MIN);
 		if (nNext > static_cast<int> (CYCLES_MAX)) nNext = static_cast<int> (CYCLES_MAX);
 		C.nCpuCycles = static_cast<unsigned> (nNext);
+		C.CpuCyclesRaw.clear ();
 		break;
 	}
 	case ID_CYCLE_STEP:
@@ -1476,7 +1493,7 @@ static void ActivateItem (const TCanvas &Base, TKeyRepeat &Rep,
 		}
 		else if (It.Id == ID_NET_GW)
 		{
-			RunTextDialog (Base, Rep, "Default Gateway", C.Gateway, 15, C.Keymap, VAL_IPV4);
+			RunTextDialog (Base, Rep, "Default Gateway (optional)", C.Gateway, 15, C.Keymap, VAL_IPV4_OPT);
 		}
 		else if (It.Id == ID_WIFI_COUNTRY)
 		{
