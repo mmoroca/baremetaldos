@@ -449,10 +449,11 @@ void BareSysInfoSetCPUMax (unsigned nMHz);
 void BareSysInfoGovernorTick (unsigned nFrameMicros, unsigned nBudgetMicros,
 			      boolean bFrameChanged);
 
-/// \brief Tell the governor whether the emulator is presenting frames at all.
-///\t   FALSE means "DOS prompt": there is nothing to be slow at, so the clock
-///\t   goes to the bottom level immediately.
-void BareSysInfoSetCLIActivity (boolean bActive);
+/// \brief Tell the governor whether the emulator has stopped presenting frames.
+///\t   TRUE means idle (no frame presented for > 1 s): load counters reset and
+///\t   the clock walks down one level per IdleStepMicros.  FALSE means frames
+///\t   are arriving again.
+void BareSysInfoSetCLIActivity (boolean bIdle);
 
 /// \brief The firmware's throttling bitmask (PROPTAG_GET_THROTTLED).  It is a
 ///\t   mask, not a level: bit 0 under-voltage now, bit 1 frequency capped now,

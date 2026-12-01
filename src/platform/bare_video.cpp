@@ -334,6 +334,15 @@ void ComputeDestination (unsigned nSrcWidth, unsigned nSrcHeight)
 	s_nSrcWidth = nSrcWidth;
 	s_nSrcHeight = nSrcHeight;
 
+	// Remember the previous destination rectangle *before* the block extracted
+	// by scripts/hostcheck/gen-scaling.py so the host test does not inherit
+	// unused locals, while ComputeDestination() can still detect a shrink/shift
+	// and wipe the newly exposed margins below.
+	const unsigned nPrevX = s_nDstX;
+	const unsigned nPrevY = s_nDstY;
+	const unsigned nPrevW = s_nDstWidth;
+	const unsigned nPrevH = s_nDstHeight;
+
 	// Vertical stretch, in twentieths of a pixel so that the two values the
 	// core uses come out exact: 320x200 is a 4:3 picture in square pixels and
 	// needs 6/5 = 1.2x vertically; everything else is 1:1.  The core overrides
@@ -480,11 +489,6 @@ void ComputeDestination (unsigned nSrcWidth, unsigned nSrcHeight)
 			break;
 		}
 	}
-
-	const unsigned nPrevX = s_nDstX;
-	const unsigned nPrevY = s_nDstY;
-	const unsigned nPrevW = s_nDstWidth;
-	const unsigned nPrevH = s_nDstHeight;
 
 	if (nDstW != 0)
 	{
