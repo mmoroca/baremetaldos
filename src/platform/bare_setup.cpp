@@ -863,6 +863,14 @@ static bool WaitUIKey (TKeyRepeat &Rep, unsigned &nKeyOut, u8 &ucModsOut)
 		{
 			if (bDown)
 			{
+				// Ctrl+F5 captures the current Setup screen (including any
+				// open modal dialog) directly from the framebuffer to
+				// SD:/DOSBOX/SHOTnnnn.BMP without disturbing the UI.
+				if (nKey == RETROK_F5 && (ucMods & BARE_UI_MOD_CTRL) != 0)
+				{
+					BareVideoScreenshot ();
+					continue;
+				}
 				if (IsRepeatableKey (nKey))
 				{
 					Rep.nHeldKey = nKey;

@@ -642,6 +642,7 @@ boolean CKernel::Initialize (void)
 	{
 		constexpr unsigned KeyDelete = 127u;	// RETROK_DELETE
 		constexpr unsigned KeyF2     = 283u;	// RETROK_F2
+		constexpr unsigned KeyF5     = 286u;	// RETROK_F5
 
 		BareVideoStatusPrintForced ("Press F2 or DEL to enter Setup...");
 		BareInputSetUIMode (TRUE);
@@ -657,6 +658,11 @@ boolean CKernel::Initialize (void)
 			boolean bDown = FALSE;
 			while (BareInputPopUIKey (&nKey, &ucMods, &bDown))
 			{
+				if (bDown && nKey == KeyF5 && (ucMods & BARE_UI_MOD_CTRL) != 0)
+				{
+					BareVideoScreenshot ();
+					continue;
+				}
 				if (bDown && (nKey == KeyF2 || nKey == KeyDelete))
 				{
 					bEnterSetup = TRUE;
@@ -700,6 +706,11 @@ boolean CKernel::Initialize (void)
 		// SoundFont .sf2 or when boot_log = off).
 		BareVideoStatusPrintForced ("Starting BM-DOS...");
 	}
+
+	// Sync physical keyboard lock LEDs to off so they match DOSBox's clean
+	// startup state (startup_state_capslock/numlock = false) even if the user
+	// tapped Caps/Num Lock inside BM-DOS Setup before continuing to DOS.
+	BareInputResetLEDs ();
 
 	// --- report what we found --------------------------------------------
 	const char *pContent = PickContent ();
@@ -1858,5 +1869,5 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 
 	// Not BareVideoDeinit(): see CKernel::Cleanup().
 
-	return ShutdownHalt;
+	return BareCoreWantsReboot () ? ShutdownReboot : ShutdownHalt;
 }

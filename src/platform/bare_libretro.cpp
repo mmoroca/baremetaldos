@@ -90,6 +90,7 @@ void *s_pFrameHookParam = nullptr;
 
 boolean s_bWantsExit = FALSE;
 boolean s_bWantsSetup = FALSE;
+boolean s_bWantsReboot = FALSE;
 
 // Ctrl+F9 asks for the shutdown, Alt+Pause stops the machine where it is.  Both
 // are read by the frame loop in kernel.cpp.
@@ -349,24 +350,6 @@ extern "C" void BarePushKey (unsigned nRetroKey, boolean bDown)
 /// scancodes through retro_dosbox_map) and passing a guess would be inventing
 /// information.  The modifiers argument is the CURRENT modifier state, read
 /// from the array just updated, which is what a real frontend reports.
-// ---------------------------------------------------------------------------
-// The emulated machine's own reset, which DOS asks for with Ctrl+Alt+Del
-// ---------------------------------------------------------------------------
-//
-// DOS does not reboot by itself: Ctrl+Alt+Del is a keyboard *interrupt*, and
-// the BIOS answers it by jumping to the reset vector.  DOSBox-core has no such
-// path - the SDL frontend's Restart handler lives in sdlmain.cpp, which is not
-// part of a libretro build, and nothing in the core watches for the sequence.
-// So the port watches for it.
-//
-// It is checked while the keys go down, and the reboot is deferred to the
-// keyboard callback that follows: the emulator task is parked at a frame
-// boundary at that moment and it is safe to touch DOSBox's globals there.  The
-// actual reboot reloads the program from the reset vector, which is what a
-// power-on would do, and it keeps the mounted drives because the mount
-// happened in autoexec - a *soft* reboot is what a PC's Ctrl+Alt+Del gives.
-static boolean s_bRebootArmed = FALSE;
-
 // A screenshot was asked for and the frame loop has not taken it yet.
 static boolean s_bScreenshotPending = FALSE;
 
@@ -440,23 +423,6 @@ extern "C" boolean BareTakeScreenshotRequest (void)
 	s_bScreenshotPending = FALSE;
 
 	return TRUE;
-}
-
-static void CheckCtrlAltDel (unsigned nRetroKey, boolean bDown)
-{
-	if (!bDown)
-	{
-		if (nRetroKey == RETROK_DELETE)
-		{
-			s_bRebootArmed = FALSE;
-		}
-		return;
-	}
-
-	if (IsCtrlDown () && IsAltDown () && nRetroKey == RETROK_DELETE)
-	{
-		s_bRebootArmed = TRUE;
-	}
 }
 
 extern "C" void BareDeliverKey (unsigned nRetroKey, boolean bDown)
@@ -687,32 +653,25 @@ extern "C" void BareDeliverKey (unsigned nRetroKey, boolean bDown)
 		return;
 	}
 
-	if (!s_bCoreKeyboardCallbackSet || s_CoreKeyboardCallback.callback == nullptr)
+	// Ctrl+Alt+Del (either main Delete or numpad Del): stop DOSBox cleanly,
+	// flush the SD card in Cleanup() and reboot back into a fresh DOS prompt.
+	// DOSBox's emulated BIOS (bios_keyboard.cpp) does not implement Ctrl+Alt+Del
+	// and libretro.cpp's restart_program() is an unimplemented stub, so a clean
+	// hardware reboot through ShutdownReboot is the honest soft reset here.
+	if ((nRetroKey == RETROK_DELETE || nRetroKey == RETROK_KP_PERIOD)
+	    && bDown && IsCtrlDown () && IsAltDown ())
 	{
+		CLogger::Get ()->Write (FromBare, LogNotice,
+					"Ctrl+Alt+Del: flushing card and rebooting BM-DOS");
+		BareVideoFooterSetVisible (TRUE);
+		BareVideoFooter (0, "Ctrl+Alt+Del: flushing the card and rebooting...");
+		s_bWantsReboot = TRUE;
+		s_bWantsExit = TRUE;
 		return;
 	}
 
-	// Ctrl+Alt+Del: the sequence is consumed here, so DOS never sees the
-	// three keys as typing, and the reboot happens on the Delete press.
-	CheckCtrlAltDel (nRetroKey, bDown);
-	if (s_bRebootArmed)
+	if (!s_bCoreKeyboardCallbackSet || s_CoreKeyboardCallback.callback == nullptr)
 	{
-		s_bRebootArmed = FALSE;
-
-		CLogger::Get ()->Write (FromBare, LogNotice, "Ctrl+Alt+Del: rebooting");
-		BareVideoStatusPrint ("Ctrl+Alt+Del: rebooting");
-
-		// NOT retro_reset().  DOSBox-core's retro_reset() does
-		// Control->StartUp() again on the emulator thread - the same call
-		// that builds the machine at power-on - and this port has no way to
-		// know what half-initialised state that leaves behind, while the
-		// screen keeps showing the old machine.  The honest alternative is
-		// to finish the sequence for the guest: the three keys are down, so
-		// the emulated BIOS gets the Delete it was waiting for and resets
-		// itself, which is exactly what a PC does.
-		s_CoreKeyboardCallback.callback (true, RETROK_DELETE, 0, 0);
-		s_CoreKeyboardCallback.callback (false, RETROK_DELETE, 0, 0);
-
 		return;
 	}
 
@@ -1162,14 +1121,14 @@ static void InstallBMDOSText (void)
 		"\n"
 		"\033[33;1mCTRL-F1\033[0m         : Open BM-DOS Setup utility (or press F2/DEL at boot).\n"
 		"\033[33;1mPetSis (PrtSc)\033[0m  : Cycle status panel (Basic / Perf+Audio / Full / Off).\n"
-		"\033[33;1mCTRL-ALT-PetSis\033[0m : Reboot the Raspberry Pi.\n"
+		"\033[33;1mCTRL-ALT-DEL\033[0m    : Flush SD card and reboot BM-DOS safely.\n"
+		"\033[33;1mCTRL-ALT-PetSis\033[0m : Immediate hardware reboot (emergency).\n"
 		"\033[33;1mCTRL-F9\033[0m         : Stop DOSBox and flush open buffers to SD (safe off).\n"
 		"\033[33;1mALT-PAUSE\033[0m       : Pause / Resume emulation.\n"
 		"\033[33;1mCTRL-F5\033[0m         : Save a screenshot to /DOSBOX/SHOTnnnn.BMP.\n"
 		"\033[33;1mCTRL-F11\033[0m        : Decrease emulated CPU cycles (-2000).\n"
 		"\033[33;1mCTRL-F12\033[0m        : Increase emulated CPU cycles (+2000).\n"
 		"\033[33;1mCTRL-F4\033[0m         : Update drive cache / swap mounted disk image.\n"
-		"\033[33;1mCTRL-ALT-DEL\033[0m    : Send soft reset to the emulated DOS BIOS.\n"
 		"\n"
 		"Tip: use \033[33;1mCTRL-F9\033[0m (or \033[34;1mEXIT\033[0m) after saving games so all open files are\n"
 		"flushed to the SD card before cutting power.\n");
@@ -1308,6 +1267,11 @@ boolean BareCoreWantsExit (void)
 boolean BareCoreWantsSetup (void)
 {
 	return s_bWantsSetup;
+}
+
+boolean BareCoreWantsReboot (void)
+{
+	return s_bWantsReboot;
 }
 
 // Adapter between the two shapes of the same idea: bare_thread.cpp says "the

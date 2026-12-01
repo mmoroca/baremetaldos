@@ -99,6 +99,9 @@ boolean BareCoreWantsExit (void);
 /// \brief Did the user press Ctrl+F1 inside DOS to open BM-DOS Setup?
 boolean BareCoreWantsSetup (void);
 
+/// \brief Did the user press Ctrl+Alt+Del inside DOS for a clean reboot?
+boolean BareCoreWantsReboot (void);
+
 /// \brief TRUE while the emulated machine is paused (Alt+Pause).
 ///\t   The frame loop stops calling retro_run() and stops pacing; nothing is
 ///\t   reset, so resuming continues from the same emulated instant.
@@ -336,6 +339,10 @@ void    BareInputDeinit (void);
 /// \brief Service USB and turn it into libretro key/mouse state.  Called once
 ///	   per frame by the core's input poll callback.
 void    BareInputPoll (void);
+
+/// \brief Reset keyboard lock LEDs (Num/Caps/Scroll) to off so the physical
+///\t   LEDs match DOSBox's clean startup state (startup_state_* = false).
+void    BareInputResetLEDs (void);
 
 // Modifier bitmask reported alongside Setup UI key events.
 constexpr u8 BARE_UI_MOD_SHIFT = 0x01;

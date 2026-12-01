@@ -31,6 +31,7 @@
 // (at your option) any later version.
 //
 #include "bare_env.h"
+#include "bare_hid_diff.h"
 
 #include "libretro.h"
 
@@ -53,17 +54,8 @@ namespace {
 
 CUSBKeyboardDevice *s_pKeyboard = nullptr;
 
-// Raw modifier byte from the last HID report (see usbhid.h).
-//
-// Kept, and not just for reference: SetModifierKeys() is only called on the
-// transition of a *key* report, and a keyboard that is asked to change its LED
-// state re-sends its modifier byte with no key change - which is exactly when
-// a half-pressed Shift has to be re-delivered.  Reading the last raw byte here
-// is what lets the poll path notice that.  See BareInputPoll().
-u8 s_ucModifiers = 0;
-
-// The last report, so we can detect which usage IDs went down and up.
-u8 s_LastKeys[6] = { 0, 0, 0, 0, 0, 0 };
+// Edge-detection & LED state for USB HID boot keyboard reports (see bare_hid_diff.h).
+bare_hid::TState s_HidState {};
 
 // Mouse state accumulated since the last poll.
 int s_nMouseDX = 0;
@@ -104,8 +96,8 @@ const TKeyMap s_KeyMap[] =
 	{ 0x33, RETROK_SEMICOLON },	{ 0x34, RETROK_QUOTE },
 	{ 0x35, RETROK_BACKQUOTE },	{ 0x36, RETROK_COMMA },
 	{ 0x37, RETROK_PERIOD },	{ 0x38, RETROK_SLASH },
-	{ 0x32, RETROK_UNKNOWN },	// "non-US #", nearest DOS key is '\', see below
-	{ 0x64, RETROK_OEM_102 },	// the extra key on ISO keyboards
+	{ 0x32, RETROK_BACKSLASH },	// ISO non-US # / 'ç' (scancode 0x2B in DOS)
+	{ 0x64, RETROK_OEM_102 },	// the extra key on ISO keyboards (< >)
 
 	// Caps Lock.  Missing until now, and it is the one key the core maps to
 	// DOS *and* mirrors to the host LEDs, so without it Caps Lock did nothing
@@ -160,162 +152,67 @@ unsigned UsageToRetro (u8 ucUsage)
 	return RETROK_UNKNOWN;
 }
 
-// Modifier bits, from Circle's usbhid.h.  Circle reports them in the same
-// byte layout the HID spec uses.
-constexpr u8 ModLeftCtrl   = 0x01;
-constexpr u8 ModLeftShift  = 0x02;
-constexpr u8 ModLeftAlt    = 0x04;
-constexpr u8 ModLeftGui    = 0x08;
-constexpr u8 ModRightCtrl  = 0x10;
-constexpr u8 ModRightShift = 0x20;
-constexpr u8 ModRightAlt   = 0x40;
-constexpr u8 ModRightGui   = 0x80;
-
-void SetModifierKeys (u8 ucModifiers)
+unsigned ModifierMaskToRetro (u8 ucMask)
 {
-	// Only on change.  Circle hands us a new HID report on every keyboard
-	// event, and a modifier bit that stays down would otherwise be delivered
-	// again and again, which DOSBox would see as auto-repeat.
-	static u8 s_ucLastModifiers = 0;
-	if (ucModifiers == s_ucLastModifiers)
+	switch (ucMask)
 	{
-		return;
+	case bare_hid::MOD_LCTRL:  return RETROK_LCTRL;
+	case bare_hid::MOD_LSHIFT: return RETROK_LSHIFT;
+	case bare_hid::MOD_LALT:   return RETROK_LALT;
+	case bare_hid::MOD_LGUI:   return RETROK_LSUPER;
+	case bare_hid::MOD_RCTRL:  return RETROK_RCTRL;
+	case bare_hid::MOD_RSHIFT: return RETROK_RSHIFT;
+	case bare_hid::MOD_RALT:   return RETROK_RALT;
+	case bare_hid::MOD_RGUI:   return RETROK_RSUPER;
+	default:                   return RETROK_UNKNOWN;
 	}
-	s_ucLastModifiers = ucModifiers;
-
-	const struct
-	{
-		u8 ucBit;
-		unsigned nRetroKey;
-	} modifiers[] =
-	{
-		{ ModLeftCtrl,   RETROK_LCTRL },  { ModLeftShift,  RETROK_LSHIFT },
-		{ ModLeftAlt,    RETROK_LALT },   { ModLeftGui,    RETROK_LSUPER },
-		{ ModRightCtrl,  RETROK_RCTRL },  { ModRightShift, RETROK_RSHIFT },
-		{ ModRightAlt,   RETROK_RALT },   { ModRightGui,   RETROK_RSUPER },
-	};
-
-	for (const auto &mod : modifiers)
-	{
-		BareDeliverKey (mod.nRetroKey, (ucModifiers & mod.ucBit) != 0);
-	}
-
-	// AltGr arrives as right-alt on PC keyboards; DOS only has one alt and
-	// DOSBox maps it through the keyboard layout, so nothing else to do.
-	//
-	// Modifiers go through the same delivery path as any other key, because
-	// DOSBox's keyboard callback treats them as ordinary key events.
 }
 
 // ---------------------------------------------------------------------------
 // Caps Lock / Num Lock / Scroll Lock LEDs
 // ---------------------------------------------------------------------------
 //
-// The LEDs are a *host* feature in this port: DOSBox has no way to ask for them
-// (a libretro core cannot write to the keyboard, it can only send key events),
-// so the toggles have to be tracked here, from the lock keys as they are
-// delivered.
-//
-// Two rules make this work where a naive version does not:
-//
-//   * The LED write cannot happen in the USB handler.  SetLEDs() talks to the
-//     USB stack and Circle's own header says it "must not be called in
-//     interrupt context"; the handler runs in exactly that context.  So the
-//     handler only counts, and BareInputPoll - once per frame, from the
-//     emulator task - does the write.
-//   * It is a count, not a flag.  Two Caps Lock presses within one frame are
-//     two toggles, and a flag would lose one.  The LED *state* is a separate
-//     variable, toggled per press.
-constexpr u8 LEDNumLock    = 0x01;	// USB HID LED bits, as the keyboard
-constexpr u8 LEDCapsLock   = 0x02;	// expects them in SetLEDs()' argument
-constexpr u8 LEDScrollLock = 0x04;
-
-unsigned s_nLEDUpdatesPending = 0;
-u8 s_ucLEDState = 0;
-
-void ToggleLED (u8 ucBit)
-{
-	s_ucLEDState ^= ucBit;
-	if (s_nLEDUpdatesPending < 1000)
-	{
-		s_nLEDUpdatesPending++;		// bounded: a stuck keyboard must not
-	}					// grow this without limit
-}
+// SetLEDs() talks to the USB stack and Circle's header forbids calling it from
+// interrupt context, so KeyStatusHandler only marks s_bLEDUpdatePending and
+// BareInputPoll() performs the USB write from task level.
+boolean s_bLEDUpdatePending = FALSE;
+u8 s_ucPendingLEDs = 0;
 
 void FlushLEDUpdates (void)
 {
-	if (s_nLEDUpdatesPending == 0 || s_pKeyboard == nullptr)
+	if (!s_bLEDUpdatePending || s_pKeyboard == nullptr)
 	{
 		return;
 	}
 
-	s_nLEDUpdatesPending = 0;
-	s_pKeyboard->SetLEDs (s_ucLEDState);
+	s_bLEDUpdatePending = FALSE;
+	s_pKeyboard->SetLEDs (s_ucPendingLEDs);
 }
 
 void KeyStatusHandler (unsigned char ucModifiers, const unsigned char RawKeys[6])
 {
-	// Releases first: compare the previous report with this one.
-	for (unsigned i = 0; i < 6; i++)
-	{
-		const u8 ucOld = s_LastKeys[i];
-		if (ucOld == 0)
-		{
-			continue;
-		}
-
-		boolean bStillDown = FALSE;
-		for (unsigned j = 0; j < 6; j++)
-		{
-			if (RawKeys[j] == ucOld)
+	bare_hid::ProcessReport (
+		s_HidState,
+		static_cast<u8> (ucModifiers),
+		RawKeys,
+		[] (uint8_t ucMask, bool bDown) {
+			const unsigned nRetroKey = ModifierMaskToRetro (ucMask);
+			if (nRetroKey != RETROK_UNKNOWN)
 			{
-				bStillDown = TRUE;
-				break;
+				BareDeliverKey (nRetroKey, bDown ? TRUE : FALSE);
 			}
-		}
-
-		if (!bStillDown)
-		{
-			BareDeliverKey (UsageToRetro (ucOld), FALSE);
-		}
-	}
-
-	// Then presses.
-	for (unsigned i = 0; i < 6; i++)
-	{
-		const u8 ucNew = RawKeys[i];
-		if (ucNew == 0)
-		{
-			continue;
-		}
-
-		const unsigned nRetroKey = UsageToRetro (ucNew);
-		BareDeliverKey (nRetroKey, TRUE);
-
-		// Caps Lock toggles on the press, and the emulated BIOS needs the
-		// *release* as well to compute its own flag - which is why both
-		// edges are delivered and only the host LED is toggled here.
-		if (nRetroKey == RETROK_CAPSLOCK)
-		{
-			ToggleLED (LEDCapsLock);
-		}
-		else if (nRetroKey == RETROK_NUMLOCK)
-		{
-			ToggleLED (LEDNumLock);
-		}
-		else if (nRetroKey == RETROK_SCROLLOCK)
-		{
-			ToggleLED (LEDScrollLock);
-		}
-	}
-
-	for (unsigned i = 0; i < 6; i++)
-	{
-		s_LastKeys[i] = RawKeys[i];
-	}
-
-	s_ucModifiers = ucModifiers;
-	SetModifierKeys (ucModifiers);
+		},
+		[] (uint8_t ucUsage, bool bDown) {
+			const unsigned nRetroKey = UsageToRetro (ucUsage);
+			if (nRetroKey != RETROK_UNKNOWN)
+			{
+				BareDeliverKey (nRetroKey, bDown ? TRUE : FALSE);
+			}
+		},
+		[] (uint8_t ucLEDs) {
+			s_ucPendingLEDs = ucLEDs;
+			s_bLEDUpdatePending = TRUE;
+		});
 }
 
 void MouseStatusHandler (unsigned nButtons, int nDisplacementX, int nDisplacementY,
@@ -744,27 +641,7 @@ void BareInputPoll (void)
 	ScanMice ();
 	ScanGamepads ();
 
-	// Re-deliver the modifier state if the keyboard re-sent its reports since
-	// the last poll with the same bits but a different key set.  This is the
-	// one case SetModifierKeys() cannot catch on its own: it runs inside the
-	// USB handler, and it only fires when the modifier *bits* change.
-	//
-	// Concretely, holding Shift while the keyboard answers an LED write is
-	// enough for a report to arrive with the modifier byte unchanged and no
-	// key in the array - DOSBox would then keep Shift down after it is let
-	// go, or (worse) deliver Right-Shift as Left-Shift.  Asking the bit byte
-	// every poll costs a comparison and closes that hole.
-	{
-		static u8 s_ucLastPolled = 0;
-		if (s_ucModifiers != s_ucLastPolled)
-		{
-			s_ucLastPolled = s_ucModifiers;
-			SetModifierKeys (s_ucModifiers);
-		}
-	}
-
-	// LED writes happen here, not in the USB handler: see the comment on
-	// s_nLEDUpdatesPending.
+	// LED writes happen here, not in the USB handler.
 	FlushLEDUpdates ();
 
 	// Hand the accumulated mouse state to the core.  The core asks for it
@@ -780,6 +657,17 @@ void BareInputPoll (void)
 	// to yield explicitly.  Doing it once per frame is enough and costs
 	// nothing measurable.
 	CScheduler::Get ()->Yield ();
+}
+
+void BareInputResetLEDs (void)
+{
+	s_HidState.ucLEDs = 0;
+	s_ucPendingLEDs = 0;
+	s_bLEDUpdatePending = FALSE;
+	if (s_pKeyboard != nullptr)
+	{
+		s_pKeyboard->SetLEDs (0);
+	}
 }
 
 // ---------------------------------------------------------------------------

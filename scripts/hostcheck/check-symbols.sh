@@ -82,6 +82,7 @@ BareCorePaused
 BareCoreRunFrame
 BareCoreSetFrameHook
 BareCoreWantsExit
+BareCoreWantsReboot
 BareCoreWantsSetup
 BareDeliverKey
 BareInputCoreCallbackInstalled

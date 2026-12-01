@@ -38,8 +38,8 @@
 # Version stamp.  Printed by "make check" and "make version" so that a support
 # conversation can start with "which snapshot are you running?" instead of
 # guessing.  Bump it whenever the build system changes.
-PROJECT_SNAPSHOT ?= 2026-11-29.98
-PROJECT_SNAPSHOT_DATE ?= 2026-11-29
+PROJECT_SNAPSHOT ?= 2026-11-30.99
+PROJECT_SNAPSHOT_DATE ?= 2026-11-30
 
 # Raspberry Pi model: 3, 4 or 5.  4 is the default because it is the sweet
 # spot for this emulator (AArch64, fast enough for the interpreter core).
@@ -246,6 +246,7 @@ DOSBOX_INCLUDES = \
 DOSBOX_DEFINES := \
 	-D__LIBRETRO__ \
 	-DWITH_FAKE_SDL \
+	-DCAN_USE_LOCK=1 \
 	-DC_IPX=1 \
 	-DC_MODEM=0 \
 	-DFMT_HEADER_ONLY \
@@ -254,6 +255,12 @@ DOSBOX_DEFINES := \
 	-DPAGESIZE=4096 \
 	-D__QNX__ \
 	-DNO_PWD_H
+#
+# CAN_USE_LOCK=1: fakesdl/SDL/SDL.h forces SDL_VERSION_ATLEAST(...) to 0 so
+# desktop RetroArch frontends that report CapsLock/NumLock as held levels work.
+# On bare metal our USB HID keyboard delivers true PC make+break edges: without
+# CAN_USE_LOCK=1, bios_keyboard.cpp:320,362 clears BIOS flags1 on key release
+# so Caps Lock and Num Lock immediately turn off the moment you lift the finger.
 #
 # __QNX__ and NO_PWD_H are not a joke, and they are the same kind of decision as
 # C_IPX=0: they switch off two POSIX features of DOSBox's config.h that Circle
@@ -1384,7 +1391,7 @@ check-dynarec-hook:
 	@DOSBOX_DIR="$(DOSBOX_DIR)" HOST_CXX="$(HOST_CXX)" \
 		sh scripts/hostcheck/check-dynarec-hook.sh
 
-.PHONY: check-logtee check-net check-sdlnet check-setup
+.PHONY: check-logtee check-net check-sdlnet check-setup check-input
 check-logtee:
 	@sh scripts/hostcheck/setup.sh > /dev/null
 	@mkdir -p build
@@ -1418,12 +1425,19 @@ check-setup:
 		-o build/setup_cfg_test scripts/hostcheck/setup_cfg_test.cpp
 	@./build/setup_cfg_test $(CURDIR)/sd
 
+check-input:
+	@mkdir -p build
+	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror \
+		-I$(CURDIR)/src/platform \
+		-o build/input_test scripts/hostcheck/input_test.cpp
+	@./build/input_test
+
 .PHONY: check-host
 
 # Everything that can be checked without the ARM toolchain, in the order that
 # makes failure cheapest to read: the contract, then our kernel, then the
 # config parser.  This is the target to run before a cross build.
-check-host: check-platform check-kernel check-bootconf check-logtee check-net check-sdlnet check-setup check-scaling check-dynarec \
+check-host: check-platform check-kernel check-bootconf check-logtee check-net check-sdlnet check-setup check-input check-scaling check-dynarec \
             check-coreopts check-status check-sf2reader check-resample check-storage \
             check-governor check-portorder check-dynarec-hook
 print-srcs:
