@@ -1,15 +1,41 @@
 # BM-DOS
 
-**DOSBox on bare metal Raspberry Pi.**
+**DOSBox on bare metal Raspberry Pi — with native Ethernet/Wi-Fi IPX LAN multiplayer and a built-in BIOS Setup.**
 
 by [@mmoroca](https://github.com/mmoroca) & [arena.ai](https://arena.ai), 2026
 
-![BM-DOS booting into the DOSBox prompt](images/bm-dos.png)
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="images/SHOT0001.png" alt="BM-DOS welcome screen and DOS prompt"></td>
+    <td align="center" width="50%"><img src="images/SHOT0002.png" alt="DOOM 3-player IPX LAN match running on Raspberry Pi 400 with the PetSis status panel"></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="images/SHOT0003.png" alt="The Secret of Monkey Island running on BM-DOS"></td>
+    <td align="center" width="50%"><img src="images/SHOT0004.png" alt="Leisure Suit Larry running on BM-DOS"></td>
+  </tr>
+</table>
 
 BM-DOS turns a Raspberry Pi into a period-correct DOS machine. There is no Linux,
 no desktop and no window manager: the Pi boots straight into the DOSBox command
 prompt, and DOS programs run on it. The same source tree builds for the Pi 3, the
 Pi 4 family (including the 400 and the CM4) and the Pi 5.
+
+**Built for classic DOS LAN gaming over IPX:** BM-DOS brings up Ethernet or Wi-Fi
+in the background (DHCP or static IP) and implements full **IPX-over-UDP
+networking** (`IPXNET STARTSERVER` / `IPXNET CONNECT`), so multiple bare-metal
+Raspberry Pis — or Pis alongside PCs running DOSBox — can join classic LAN
+matches such as *DOOM* (`IPXSETUP.EXE`) straight from the DOS prompt. Every
+setting, from Wi-Fi credentials and IPX tunneling to CPU cycles, video, MIDI
+SoundFonts and `[autoexec]`, can be configured directly on the Pi through the
+built-in BIOS-style **[BM-DOS Setup Utility](#bm-dos-setup-utility)** (`F2`/`DEL`
+at boot or `Ctrl+F1` in DOS) — see [Networking and IPX](#networking-and-ipx).
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="images/SHOT0006.png" alt="BM-DOS Setup Utility — System tab"><br><sub><b>BM-DOS Setup Utility — System</b></sub></td>
+    <td align="center" width="50%"><img src="images/SHOT0011.png" alt="BM-DOS Setup Utility — Save &amp; Exit tab"><br><sub><b>BM-DOS Setup Utility — Save &amp; Exit</b></sub></td>
+  </tr>
+</table>
 
 ---
 
@@ -345,6 +371,21 @@ It scales cleanly across every supported resolution (`640x480` 1:1 up to
   (preserving comments and advanced keys), flushes the SD card and reboots;
   **F9** loads board-tuned defaults (Pi 3, Pi 4/400 or Pi 5) while keeping your
   Network, Wi-Fi, Keyboard Layout and Autoexec; **ESC** exits without saving.
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="images/SHOT0006.png" alt="BM-DOS Setup Utility — System"><br><sub><b>System</b></sub></td>
+    <td align="center" width="50%"><img src="images/SHOT0007.png" alt="BM-DOS Setup Utility — Hardware"><br><sub><b>Hardware</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="images/SHOT0008.png" alt="BM-DOS Setup Utility — Video/Audio"><br><sub><b>Video/Audio</b></sub></td>
+    <td align="center" width="50%"><img src="images/SHOT0009.png" alt="BM-DOS Setup Utility — Network"><br><sub><b>Network</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="images/SHOT0010.png" alt="BM-DOS Setup Utility — Autoexec"><br><sub><b>Autoexec</b></sub></td>
+    <td align="center" width="50%"><img src="images/SHOT0011.png" alt="BM-DOS Setup Utility — Save &amp; Exit"><br><sub><b>Save &amp; Exit</b></sub></td>
+  </tr>
+</table>
 
 ## Configuration: `boot.conf`
 
