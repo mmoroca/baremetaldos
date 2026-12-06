@@ -2,7 +2,7 @@
 
 **DOSBox on bare metal Raspberry Pi — with native Ethernet/Wi-Fi IPX LAN multiplayer and a built-in BIOS Setup.**
 
-by [@mmoroca](https://github.com/mmoroca) & [arena.ai](https://arena.ai), 2026
+by [@mmoroca](https://github.com/mmoroca) with the help of AI, 2026
 
 <table>
   <tr>
@@ -39,11 +39,28 @@ at boot or `Ctrl+F1` in DOS) — see [Networking and IPX](#networking-and-ipx).
 
 ---
 
+## Quick start (no compiling needed)
+
+1. Download `bm-dos-<date>.img.zip` from the [latest release](https://github.com/mmoroca/baremetaldos/releases/latest). One image boots Raspberry Pi 3, 4/400/CM4 and 5/500/CM5.
+2. Write it to a microSD card (8 GB or more) with Raspberry Pi Imager ("Use custom"), balenaEtcher, or on Linux:
+
+   ```bash
+   unzip -p bm-dos-<date>.img.zip | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+   ```
+
+   **Check the device with `lsblk` first: a wrong letter erases the wrong disk.**
+3. Copy your DOS games into the `dos/` folder on the card (it is plain FAT32, any computer can do it).
+4. Put the card in the Pi, plug in HDMI and a USB keyboard, and power on. It boots straight to DOS. Press **`F2`** or **`DEL`** at boot for the Setup utility (Wi-Fi, IPX, CPU speed, MIDI), and **`Ctrl+F9`** to shut down safely before cutting power.
+
+Want to build it yourself? See [Building from scratch](#building-from-scratch).
+
+---
+
 ## Contents
 
 - [What it is](#what-it-is)
 - [Hardware](#hardware)
-- [Quick start](#quick-start)
+- [Quick rebuild](#quick-rebuild)
 - [Build environment](#build-environment)
 - [Building from scratch](#building-from-scratch)
 - [Putting it on a card](#putting-it-on-a-card)
@@ -106,8 +123,8 @@ all of them:
 | `RASPPI` | Boards | Kernel image |
 |---|---|---|
 | `3` | Pi 3, Pi 3+, Zero 2 W | `kernel8.img` |
-| `4` | **default**: Pi 4, Pi 400, CM4, CM5 | `kernel8-rpi4.img` |
-| `5` | Pi 5 | `kernel_2712.img` |
+| `4` | **default**: Pi 4, Pi 400, CM4 | `kernel8-rpi4.img` |
+| `5` | Pi 5, Pi 500, CM5 | `kernel_2712.img` |
 
 The minimum is a board with 1 GB of RAM; 2 GB or more is comfortable, because the
 frame buffer and the emulator's memory come out of the same pool.
@@ -125,7 +142,7 @@ Beyond the board:
 Tested on **Raspberry Pi 3**, **Raspberry Pi 4B** and **Raspberry Pi 400** with
 a 1080p HDMI panel (and built for Raspberry Pi 5).
 
-## Quick start
+## Quick rebuild
 
 If everything is already set up on this machine:
 
@@ -1249,8 +1266,7 @@ reasoning, and the licence of every component that ends up in the image;
 * **Circle** - Rene Stange, the bare metal C++ environment for the Raspberry Pi.
   <https://github.com/rsta2/circle>
 * **circle-stdlib** - Stephan Muehlstrasser. <https://github.com/smuehlst/circle-stdlib>
-* Everything written for this port - **@mmoroca** & [arena.ai](https://arena.ai),
-  2026.
+* Everything written for this port - **@mmoroca** with the help of AI, 2026.
 
 ### The clock on a Pi 3
 

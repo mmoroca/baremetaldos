@@ -2,7 +2,7 @@
 
 **DOSBox sobre Raspberry Pi sin sistema operativo — con multijugador en red IPX por Ethernet/Wi-Fi y utilidad Setup tipo BIOS integrada.**
 
-por [@mmoroca](https://github.com/mmoroca) y [arena.ai](https://arena.ai), 2026
+por [@mmoroca](https://github.com/mmoroca) con la ayuda de IA, 2026
 
 <table>
   <tr>
@@ -39,11 +39,28 @@ DOS); más detalles en [Red e IPX](#red-e-ipx).
 
 ---
 
+## Inicio rápido (sin compilar)
+
+1. Descarga `bm-dos-<fecha>.img.zip` de la [última release](https://github.com/mmoroca/baremetaldos/releases/latest). Una sola imagen arranca en Raspberry Pi 3, 4/400/CM4 y 5/500/CM5.
+2. Escríbela en una microSD (8 GB o más) con Raspberry Pi Imager ("Use custom"), balenaEtcher o, en Linux:
+
+   ```bash
+   unzip -p bm-dos-<fecha>.img.zip | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+   ```
+
+   **Comprueba antes el dispositivo con `lsblk`: una letra equivocada borra otro disco.**
+3. Copia tus juegos de DOS a la carpeta `dos/` de la tarjeta (es FAT32 normal, vale cualquier ordenador).
+4. Pon la tarjeta en la Pi, conecta HDMI y un teclado USB y enciende. Arranca directo a DOS. Pulsa **`F2`** o **`DEL`** al arrancar para la utilidad Setup (Wi-Fi, IPX, velocidad de CPU, MIDI), y **`Ctrl+F9`** para apagar de forma segura antes de cortar la corriente.
+
+¿Prefieres compilarlo tú? Mira [Compilar desde cero](#compilar-desde-cero).
+
+---
+
 ## Índice
 
 - [Qué es](#qué-es)
 - [Hardware](#hardware)
-- [Inicio rápido](#inicio-rápido)
+- [Recompilación rápida](#recompilación-rápida)
 - [Entorno de compilación](#entorno-de-compilación)
 - [Compilar desde cero](#compilar-desde-cero)
 - [Ponerlo en una tarjeta](#ponerlo-en-una-tarjeta)
@@ -106,8 +123,8 @@ mismo árbol de fuentes cubre todas:
 | `RASPPI` | Placas | Imagen del núcleo |
 |---|---|---|
 | `3` | Pi 3, Pi 3+, Zero 2 W | `kernel8.img` |
-| `4` | **por defecto**: Pi 4, Pi 400, CM4, CM5 | `kernel8-rpi4.img` |
-| `5` | Pi 5 | `kernel_2712.img` |
+| `4` | **por defecto**: Pi 4, Pi 400, CM4 | `kernel8-rpi4.img` |
+| `5` | Pi 5, Pi 500, CM5 | `kernel_2712.img` |
 
 El mínimo es una placa con 1 GB de RAM; 2 GB o más es cómodo, porque el
 framebuffer y la memoria del emulador salen del mismo montón.
@@ -126,7 +143,7 @@ Aparte de la placa:
 Probado en **Raspberry Pi 3**, **Raspberry Pi 4B** y **Raspberry Pi 400** con
 una pantalla HDMI de 1080p (y compilado para Raspberry Pi 5).
 
-## Inicio rápido
+## Recompilación rápida
 
 Si la máquina ya está preparada:
 
@@ -1267,8 +1284,7 @@ la imagen; `LICENSE` es el texto literal de la GPL-3.0, y nada más.
   <https://github.com/rsta2/circle>
 * **circle-stdlib** - Stephan Muehlstrasser.
   <https://github.com/smuehlst/circle-stdlib>
-* Todo lo escrito para este port - **@mmoroca** y [arena.ai](https://arena.ai),
-  2026.
+* Todo lo escrito para este port - **@mmoroca** con la ayuda de IA, 2026.
 
 ### El reloj en una Pi 3
 
