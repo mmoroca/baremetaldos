@@ -847,8 +847,12 @@ DIR D:\
 ```
 
 `USBCD1` is the first detected optical drive. Additional drives are numbered
-`USBCD2`, and so on. Run `IMGMOUNT -u D` before ejecting or changing discs,
-then mount the next disc again. Physical drives support read-only data access.
+`USBCD2`, and so on. DOS directory queries detect disc changes and reload the
+volume label, root directory and cached sectors, including when both discs
+have the same capacity. An empty or loading drive returns a read error; retry
+after the replacement disc is ready. Close files before changing discs.
+You can also unmount with `IMGMOUNT -u D` and mount the next disc explicitly.
+Physical drives support read-only data access.
 The data-disc backend supports a single ISO 9660 track and media smaller than
 2 GiB. Use a CUE/BIN image for CD audio tracks.
 

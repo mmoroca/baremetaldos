@@ -853,8 +853,12 @@ DIR D:\
 ```
 
 `USBCD1` es la primera unidad óptica detectada. Las siguientes se numeran
-`USBCD2`, etc. Ejecuta `IMGMOUNT -u D` antes de expulsar o cambiar el disco y
-monta el siguiente. Las unidades físicas permiten leer discos de datos.
+`USBCD2`, etc. Las consultas de directorio detectan los cambios de disco y
+recargan la etiqueta, el directorio raíz y la caché, incluso con discos de
+igual capacidad. Si la unidad está vacía o cargando, devuelve un error de
+lectura; repite la operación cuando esté lista. Cierra los archivos antes de
+cambiar el disco. También puedes usar `IMGMOUNT -u D` y montar el siguiente.
+Las unidades físicas permiten leer discos de datos.
 Se admite una pista ISO 9660 y medios de menos de 2 GiB.
 Para pistas de audio de CD, usa una imagen CUE/BIN.
 

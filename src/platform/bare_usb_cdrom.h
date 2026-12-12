@@ -21,7 +21,8 @@ inline unsigned BareUsbCdromNumber (const char *pName)
 }
 
 constexpr unsigned BareUsbCdromSectorSize = 2048;
-int BareUsbCdromLength (unsigned nDevice);
+int BareUsbCdromLength (unsigned nDevice, unsigned *pGeneration = nullptr);
 bool BareUsbCdromRead (unsigned nDevice, void *pBuffer, int nOffset, int nBytes);
+const char *BareUsbCdromLastError ();
 
 #endif

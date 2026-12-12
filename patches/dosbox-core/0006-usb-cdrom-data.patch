@@ -33,7 +33,25 @@
  #include "drives.h"
  #include "support.h"
  #include "setup.h"
-@@ -169,6 +173,46 @@
+@@ -165,10 +169,67 @@
+ 
+ void CDROM_Interface_Image::InitNewMedia()
+ {
++#ifdef __circle__
++	if (usbDevice) {
++		unsigned generation = 0;
++		const int length = BareUsbCdromLength(usbDevice, &generation);
++		if (length <= 0) {
++			ClearTracks();
++			usbGeneration = generation;
++		} else if (generation != usbGeneration || tracks.empty()) {
++			char path[32];
++			snprintf(path, sizeof(path), "usbcd%u", usbDevice);
++			if (!SetDevice(path, 0)) ClearTracks();
++		}
++	}
++#endif
+ }
  
  bool CDROM_Interface_Image::SetDevice(char* path, int /*forceCD*/)
  {
@@ -56,7 +74,8 @@
 +			const int length;
 +		};
 +
-+		const int length = BareUsbCdromLength(device);
++		usbDevice = device;
++		const int length = BareUsbCdromLength(device, &usbGeneration);
 +		if (length > 0) {
 +			auto file = std::make_unique<UsbCdromTrack>(device, length);
 +			if (CanReadPVD(file.get(), COOKED_SECTOR_SIZE, false)) {
@@ -70,8 +89,10 @@
 +		}
 +
 +		char message[MAX_LINE_LENGTH];
++		const char *detail = BareUsbCdromLastError();
 +		snprintf(message, sizeof(message),
-+		         "Could not read an ISO 9660 disc from %s. Check the drive and disc.\r\n", path);
++		         "Could not read an ISO 9660 disc from %s.%s%s\r\n", path,
++		         *detail ? " " : " Check the drive and disc.", detail);
 +		Bit16u size = static_cast<Bit16u>(strlen(message));
 +		DOS_WriteFile(STDOUT, reinterpret_cast<Bit8u *>(message), &size);
 +		return false;
@@ -80,7 +101,40 @@
  	if (LoadCueSheet(path)) return true;
  	if (LoadIsoFile(path)) return true;
  	
-@@ -479,7 +523,7 @@
+@@ -189,6 +250,7 @@
+ 
+ bool CDROM_Interface_Image::GetAudioTracks(int& stTrack, int& end, TMSF& leadOut)
+ {
++	if (tracks.empty()) return false;
+ 	stTrack = 1;
+ 	end = (int)(tracks.size() - 1);
+ 	FRAMES_TO_MSF(tracks[tracks.size() - 1].start + 150, &leadOut.min, &leadOut.sec, &leadOut.fr);
+@@ -224,6 +286,16 @@
+ 
+ bool CDROM_Interface_Image::GetMediaTrayStatus(bool& mediaPresent, bool& mediaChanged, bool& trayOpen)
+ {
++#ifdef __circle__
++	if (usbDevice) {
++		const unsigned previous = usbGeneration;
++		InitNewMedia();
++		mediaPresent = !tracks.empty();
++		mediaChanged = usbGeneration != previous;
++		trayOpen = !mediaPresent;
++		return true;
++	}
++#endif
+ 	mediaPresent = true;
+ 	mediaChanged = false;
+ 	trayOpen = false;
+@@ -319,6 +391,7 @@
+ 
+ int CDROM_Interface_Image::GetTrack(int sector)
+ {
++	if (tracks.size() < 2) return -1;
+ 	vector<Track>::iterator i = tracks.begin();
+ 	vector<Track>::iterator end = tracks.end() - 1;
+ 	
+@@ -479,7 +552,7 @@
  	int seek = 16 * sectorSize;	// first vd is located at sector 16
  	if (sectorSize == RAW_SECTOR_SIZE && !mode2) seek += 16;
  	if (mode2) seek += 24;
@@ -167,3 +221,87 @@
  	}
  }
  
+@@ -288,6 +296,9 @@
+ }
+ 
+ bool isoDrive::FindNext(DOS_DTA &dta) {
++#ifdef __circle__
++	if (!RefreshUsbMedia()) return false;
++#endif
+ 	Bit8u attr;
+ 	char pattern[DOS_NAMELENGTH_ASCII];
+ 	dta.GetSearchParams(attr, pattern);
+@@ -526,7 +537,7 @@
+ bool isoDrive :: loadImage() {
+ 	Bit8u pvd[COOKED_SECTOR_SIZE];
+ 	dataCD = false;
+-	readSector(pvd, ISO_FIRST_VD);
++	if (!readSector(pvd, ISO_FIRST_VD)) return false;
+ 	if (pvd[0] == 1 && !strncmp((char*)(&pvd[1]), "CD001", 5) && pvd[6] == 1) iso = true;
+ 	else if (pvd[8] == 1 && !strncmp((char*)(&pvd[9]), "CDROM", 5) && pvd[14] == 1) iso = false;
+ 	else return false;
+@@ -538,7 +549,36 @@
+ 	return false;
+ }
+ 
++#ifdef __circle__
++bool isoDrive::RefreshUsbMedia()
++{
++	const unsigned device = BareUsbCdromNumber(fileName);
++	if (!device) return true;
++	unsigned generation = 0;
++	const int length = BareUsbCdromLength(device, &generation);
++	if (length > 0 && usbMediaReady && generation == usbMediaGeneration) return true;
++	// Never interpret sectors from a replacement disc with the old root entry.
++	usbMediaReady = false;
++	dataCD = false;
++	for (auto &entry : sectorHashEntries) entry.valid = false;
++	for (auto &entry : dirIterators) entry.valid = false;
++	nextFreeDirIterator = 0;
++	discLabel[0] = 0;
++	if (length <= 0 || UpdateMscdex(driveLetter, fileName, subUnit) != 0 || !loadImage())
++		return false;
++	usbMediaGeneration = generation;
++	usbMediaReady = true;
++	char label[32] = {};
++	MSCDEX_GetVolumeName(subUnit, label);
++	Set_Label(label, discLabel, true);
++	return true;
++}
++#endif
++
+ bool isoDrive :: lookup(isoDirEntry *de, const char *path) {
++#ifdef __circle__
++	if (!RefreshUsbMedia()) return false;
++#endif
+ 	if (!dataCD) return false;
+ 	*de = this->rootEntry;
+ 	if (!strcmp(path, "")) return true;
+--- a/src/dos/drives.h
++++ b/src/dos/drives.h
+@@ -357,6 +357,12 @@
+ 	virtual char const* GetLabel(void) {return discLabel;};
+ 	virtual void Activate(void);
+ private:
++#ifdef __circle__
++	bool RefreshUsbMedia();
++	unsigned usbMediaGeneration = 0;
++	bool usbMediaReady = false;
++#endif
++
+ 	int  readDirEntry(isoDirEntry *de, Bit8u *data);
+ 	bool loadImage();
+ 	bool lookupSingle(isoDirEntry *de, const char *name, Bit32u sectorStart, Bit32u length);
+--- a/src/dos/cdrom.h
++++ b/src/dos/cdrom.h
+@@ -231,6 +231,10 @@
+ 	bool	GetCueString(std::string &str, std::istream &in);
+ 	bool	AddTrack(Track &curr, int &shift, int prestart, int &totalPregap, int currPregap);
+ 
++#ifdef __circle__
++	unsigned usbDevice = 0;
++	unsigned usbGeneration = 0;
++#endif
+ static	int	refCount;
+ 	std::vector<Track>	tracks;
+ typedef	std::vector<Track>::iterator	track_it;

@@ -23,9 +23,17 @@ cat > build/usb-cdrom/circle/usb/usbmassdevice.h <<'EOF'
 class CUSBBulkOnlyMassStorageDevice : public CDevice {
 public:
 	unsigned GetOpticalBlockCount ();
+	unsigned GetOpticalMediaGeneration ();
 	boolean ReadOpticalBlocks (void *, u32, unsigned);
 };
 EOF
 "${HOST_CXX:-g++}" -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Werror \
     -Ibuild/usb-cdrom -o build/usb_cdrom_test scripts/hostcheck/usb_cdrom_test.cpp
 ./build/usb_cdrom_test
+python3 scripts/hostcheck/gen-usb-cdrom-media.py
+"${HOST_CXX:-g++}" -std=gnu++23 -O0 -Wall -Wextra -Werror \
+    -o build/usb_cdrom_transport_test scripts/hostcheck/usb_cdrom_transport_test.cpp
+./build/usb_cdrom_transport_test
+"${HOST_CXX:-g++}" -std=gnu++23 -O0 -Wall -Wextra -Werror \
+    -o build/usb_cdrom_media_test scripts/hostcheck/usb_cdrom_media_test.cpp
+./build/usb_cdrom_media_test

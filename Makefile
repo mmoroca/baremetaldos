@@ -1421,7 +1421,7 @@ check-sdlnet:
 
 .PHONY: check-usb-cdrom
 check-usb-cdrom:
-	@HOST_CXX="$(HOST_CXX)" sh scripts/hostcheck/check-usb-cdrom.sh
+	@HOST_CXX="$(HOST_CXX)" DOSBOX_DIR="$(DOSBOX_DIR)" CIRCLEHOME="$(CIRCLEHOME)" sh scripts/hostcheck/check-usb-cdrom.sh
 
 check-setup:
 	@mkdir -p build

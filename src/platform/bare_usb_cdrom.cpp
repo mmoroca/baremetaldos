@@ -7,6 +7,7 @@
 #include <limits>
 
 namespace {
+const char *LastError = "";
 
 CUSBBulkOnlyMassStorageDevice *FindOpticalDrive (unsigned nDevice)
 {
@@ -16,12 +17,18 @@ CUSBBulkOnlyMassStorageDevice *FindOpticalDrive (unsigned nDevice)
 
 } // namespace
 
-int BareUsbCdromLength (unsigned nDevice)
+int BareUsbCdromLength (unsigned nDevice, unsigned *pGeneration)
 {
 	auto *pDrive = FindOpticalDrive (nDevice);
+	LastError = pDrive == nullptr ? "USB optical drive was not detected at boot" : "";
 	const unsigned nBlocks = pDrive != nullptr ? pDrive->GetOpticalBlockCount () : 0;
+	if (pGeneration != nullptr)
+		*pGeneration = pDrive != nullptr ? pDrive->GetOpticalMediaGeneration () : 0;
 	if (nBlocks == 0 || nBlocks > std::numeric_limits<int>::max () / BareUsbCdromSectorSize)
 	{
+		if (pDrive != nullptr)
+			LastError = nBlocks == 0 ? "USB drive is not ready or has no 2048-byte data disc"
+				: "USB disc exceeds the supported size";
 		return -1;
 	}
 	return static_cast<int> (nBlocks * BareUsbCdromSectorSize);
@@ -39,6 +46,7 @@ bool BareUsbCdromRead (unsigned nDevice, void *pBuffer, int nOffset, int nBytes)
 	auto *pDrive = FindOpticalDrive (nDevice);
 	if (pDrive == nullptr)
 	{
+		LastError = "USB optical drive was not detected at boot";
 		return false;
 	}
 
@@ -51,11 +59,18 @@ bool BareUsbCdromRead (unsigned nDevice, void *pBuffer, int nOffset, int nBytes)
 		const unsigned nChunk = std::min (nBlocks, 16u);
 		if (!pDrive->ReadOpticalBlocks (pDest, nLBA, nChunk))
 		{
+			LastError = "USB sector read failed; retry mounting after the drive is ready";
 			return false;
 		}
 		nLBA += nChunk;
 		nBlocks -= nChunk;
 		pDest += nChunk * BareUsbCdromSectorSize;
 	}
+	LastError = "";
 	return true;
+}
+
+const char *BareUsbCdromLastError ()
+{
+	return LastError;
 }
