@@ -69,6 +69,7 @@ Want to build it yourself? See [Building from scratch](#building-from-scratch).
 - [Configuration: `cmdline.txt`](#configuration-cmdlinetxt)
 - [Configuration: `config.txt` and `dosbox.conf`](#configuration-configtxt-and-dosboxconf)
 - [MIDI with a SoundFont](#midi-with-a-soundfont)
+- [USB MIDI output](#usb-midi-output)
 - [Networking and IPX](#networking-and-ipx)
 - [CD and floppy images (`IMGMOUNT`)](#cd-and-floppy-images-imgmount)
 - [Keys](#keys)
@@ -105,6 +106,7 @@ What works today:
 | ARM clock governor, 600 MHz at the DOS prompt | works |
 | Status panel, screenshots, safe shutdown | works |
 | MIDI with a SoundFont (`.sf2`) over MPU-401 | works |
+| USB MIDI 1.0 output over MPU-401 | supported |
 | Ethernet & Wi-Fi networking (DHCP / static IP) and IPX over UDP | works |
 | Built-in BIOS-style Setup utility (`F2`/`DEL` at boot, `Ctrl+F1` in DOS) | works |
 | MT-32 / MT-32 ROM | not implemented (no MT-32 emulation on bare metal) |
@@ -379,7 +381,7 @@ It scales cleanly across every supported resolution (`640x480` 1:1 up to
   `hercules`, `vesa_nolfb`, `vesa_oldvbe`), Joystick (`none`/`auto`/`2axis`/`4axis`),
   Sound Blaster (plus read-only Port/IRQ/DMA display), PC Speaker, Gravis
   Ultrasound (plus read-only Port/IRQ/DMA display), Tandy Sound, and automatic
-  `.sf2` MIDI SoundFont picker from `/dosbox/system/soundfonts/`.
+  MIDI output to USB or a `.sf2` SoundFont from `/dosbox/system/soundfonts/`.
 * **Network:** DHCP / Static IP / Off, Ethernet vs Wi-Fi (`country`, `SSID`,
   `PSK` written to `/wpa_supplicant.conf`, or renamed to `.disabled` when
   switching back to Ethernet so credentials are kept), and IPX Tunneling.
@@ -684,9 +686,8 @@ No SoundFont ships in the image: they range from 1 MB to several hundred MB and
 each has its own licence.  Without `mpu401` or without `midiconfig` the port does
 nothing and the music stays with the Sound Blaster, which is the default.
 
-`midiconfig` does **not** configure an external MIDI module as it does on a PC
-DOSBox: here it is the name (or the path) of the `.sf2`.  The `mididevice` key is
-not read by this port.
+`midiconfig` selects a SoundFont by name or path, or selects USB MIDI with
+the value `usb`.
 
 ### What `midiconfig` accepts
 
@@ -773,7 +774,24 @@ SF2 31559 KB: 3.2 MB/s, 9863 ms SD, 501 ms tsf (plain)
 - **Extended GS / XG**: the reset messages (GM System On and GS Reset) and the 16
   channels with the SoundFont's banks are handled; there is no GS/XG remapping
   beyond that.
-- **Output to an external MIDI module**: there is no serial or USB MIDI port.
+
+## USB MIDI output
+
+Connect a class-compliant USB MIDI 1.0 synthesizer or USB-to-DIN MIDI adapter
+before boot. In Setup, open **Sound & MIDI → MIDI Output** and select
+**USB MIDI**, or set the following in `/dosbox/dosbox.conf`:
+
+```ini
+[midi]
+mpu401=intelligent
+midiconfig=usb
+```
+
+In the DOS game, select General MIDI or MPU-401 music at port `330h`.
+BM-DOS sends MIDI to virtual cable 0 of the first USB MIDI device
+(`umidi1`). The external synth generates the music, so connect your audio
+output to the synth. `MIXER /LISTMIDI` shows whether Circle detected the device.
+This feature supports MIDI output from DOS.
 
 ## Networking and IPX
 

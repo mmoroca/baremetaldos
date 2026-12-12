@@ -69,6 +69,7 @@ DOS); más detalles en [Red e IPX](#red-e-ipx).
 - [Configuración: `cmdline.txt`](#configuración-cmdlinetxt)
 - [Configuración: `config.txt` y `dosbox.conf`](#configuración-configtxt-y-dosboxconf)
 - [MIDI con SoundFont](#midi-con-soundfont)
+- [Salida MIDI USB](#salida-midi-usb)
 - [Red e IPX](#red-e-ipx)
 - [Imágenes de CD y de disquete (`IMGMOUNT`)](#imágenes-de-cd-y-de-disquete-imgmount)
 - [Teclas](#teclas)
@@ -105,6 +106,7 @@ Lo que funciona hoy:
 | Governor del reloj ARM, 600 MHz en el prompt de DOS | funciona |
 | Panel de estado, capturas de pantalla, apagado seguro | funciona |
 | MIDI con SoundFont (`.sf2`) sobre MPU-401 | funciona |
+| Salida MIDI USB 1.0 por MPU-401 | disponible |
 | Red Ethernet y Wi-Fi (DHCP / IP fija) e IPX sobre UDP | funciona |
 | Utilidad de configuración estilo BIOS (`F2`/`DEL` al arrancar, `Ctrl+F1` en DOS) | funciona |
 | MT-32 / MT-32 ROM | no implementado (no hay emulación de MT-32 sin sistema operativo) |
@@ -688,8 +690,8 @@ cada una tiene su propia licencia.  Sin `mpu401` o sin `midiconfig` el port no
 hace nada y la música sigue siendo la del Sound Blaster, que es lo que hay por
 defecto.
 
-`midiconfig` **no** configura un módulo MIDI externo, como en DOSBox de PC: aquí
-es el nombre (o la ruta) del `.sf2`.  La clave `mididevice` no la lee este port.
+`midiconfig` selecciona una SoundFont por nombre o ruta, o la salida MIDI USB
+con el valor `usb`.
 
 ### Qué nombre acepta `midiconfig`
 
@@ -778,7 +780,24 @@ SF2 31559 KB: 3.2 MB/s, 9863 ms SD, 501 ms tsf (plain)
 - **GS / XG extendidos**: se atienden los mensajes de reset (GM System On y GS
   Reset) y los 16 canales con los bancos de la soundfont; no hay traducción de
   GS/XG a bancos más allá de eso.
-- **Salida a un módulo MIDI externo**: no hay puerto MIDI serie ni USB MIDI.
+
+## Salida MIDI USB
+
+Conecta un sintetizador o adaptador USB a DIN compatible con la clase USB MIDI 1.0
+antes de arrancar. En Setup, selecciona **USB MIDI** en **MIDI Output**, o añade
+estos valores a `/dosbox/dosbox.conf`:
+
+```ini
+[midi]
+mpu401=intelligent
+midiconfig=usb
+```
+
+En el juego, elige General MIDI o MPU-401 en el puerto `330h`. BM-DOS envía
+los mensajes por el cable virtual 0 del primer dispositivo MIDI USB
+(`umidi1`). El sintetizador externo genera el sonido. `MIXER /LISTMIDI`
+indica si Circle detectó el dispositivo. Esta función proporciona salida
+MIDI desde DOS.
 
 ## Red e IPX
 

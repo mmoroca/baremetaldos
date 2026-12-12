@@ -182,7 +182,7 @@ struct TConfig
 	unsigned nGusIrq  = 5;
 	unsigned nGusDma  = 3;
 	std::string TandySound = "auto";
-	std::string SoundFont;		// empty = Disabled
+	std::string SoundFont;		// .sf2 name, "usb", or empty for Disabled
 
 	// Network
 	unsigned nNetMode = NET_MODE_DHCP;
@@ -1127,9 +1127,10 @@ inline void LoadAll (const TPaths &Paths, TConfig &Cfg,
 
 		if (Mpu401 != "none" && !MidiConfig.empty ())
 		{
-			// Strip leading path if present so it matches SoundFonts entries.
+			// Keep the USB setting canonical, or match the SoundFont list by basename.
 			const size_t nSlash = MidiConfig.find_last_of ("/\\");
-			Cfg.SoundFont = (nSlash != std::string::npos)
+			Cfg.SoundFont = ToLowerCopy (MidiConfig) == "usb" ? "usb"
+					: (nSlash != std::string::npos)
 					? MidiConfig.substr (nSlash + 1)
 					: MidiConfig;
 		}

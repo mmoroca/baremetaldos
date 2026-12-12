@@ -3,7 +3,7 @@
 //
 // by @mmoroca & arena.ai 2026  -  https://arena.ai
 //
-// BM-DOS - General MIDI synthesis via TinySoundFont (tsf.h).
+// BM-DOS - MIDI output via TinySoundFont or Circle's USB MIDI host driver.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -25,17 +25,10 @@
 // #if guard.  Instead, this file provides the four symbols the rest of the
 // core links against:
 //
-//   MIDI_Init(Section*)         reads [midi] (mpu401 + midiconfig), loads the
-//                               .sf2 SoundFont through TinySoundFont, and
-//                               registers the "TSF" mixer channel at 44100 Hz.
-//   MIDI_Available()            true once the SoundFont and mixer channel are
-//                               live; MPU401_Init (which runs immediately after
-//                               MIDI_Init) checks this before installing ports
+//   MIDI_Init(Section*)         selects the output from [midi] midiconfig.
+//   MIDI_Available()            tells MPU401_Init whether to install ports
 //                               0x330/0x331.
-//   MIDI_RawOutByte(Bit8u)      byte-stream MIDI parser copied from upstream's
-//                               src/gui/midi.cpp:131-208 (running status,
-//                               realtime messages, SysEx accumulation) wired
-//                               to TinySoundFont.
+//   MIDI_RawOutByte(Bit8u)      parses the guest's MIDI byte stream.
 //   midi                        the global DB_Midi state struct declared in
 //                               include/midi.h.
 //
@@ -48,6 +41,7 @@
 //
 // Relative names in midiconfig are resolved under /dosbox/system/soundfonts/
 // on the SD card; full paths starting with "/" or "SD:/" are also accepted.
+// midiconfig=usb selects the USB MIDI output.
 //
 // Why the loaded tsf* instance is cached across MIDI_Destroy / MIDI_Init:
 // during startup, libretro.cpp's second check_variables() pass updates
@@ -80,6 +74,9 @@
 #include "setup.h"
 
 #include "bare_env.h"
+
+#include <circle/devicenameservice.h>
+#include <circle/usb/usbmidi.h>
 
 #include <cerrno>
 #include <cstdio>
@@ -133,6 +130,52 @@ public:
 };
 
 TsfMidiHandler s_TsfHandler;
+
+CUSBMIDIDevice *GetUsbMidiDevice ()
+{
+	return static_cast<CUSBMIDIDevice *> (
+		CDeviceNameService::Get ()->GetDevice ("umidi1", FALSE));
+}
+
+class UsbMidiHandler final : public MidiHandler
+{
+public:
+	const char *GetName () override { return "usb"; }
+
+	void ListAll (Program *pProgram) override
+	{
+		if (pProgram != nullptr)
+		{
+			pProgram->WriteOut ("  USB   umidi1, cable 0 (%s)\n",
+					    GetUsbMidiDevice () ? "detected" : "not detected");
+		}
+	}
+
+	void Send (Bit8u cin, const Bit8u *data, unsigned length)
+	{
+		auto *pDevice = GetUsbMidiDevice ();
+		if (pDevice == nullptr)
+		{
+			return;
+		}
+
+		// The high nibble is the virtual cable number (0).
+		Bit8u packet[4] = {cin, 0, 0, 0};
+		memcpy (packet + 1, data, length);
+		if (!pDevice->SendEventPackets (packet, sizeof packet) && !m_bSendError)
+		{
+			m_bSendError = true;
+			BareLog (3, "MIDI: USB transfer failed on umidi1");
+		}
+	}
+
+	void Close () override { m_bSendError = false; }
+
+private:
+	bool m_bSendError = false;
+};
+
+UsbMidiHandler s_UsbHandler;
 
 // Event length lookup table copied verbatim from src/gui/midi.cpp:44-65.
 const Bit8u kMidiEvtLen[256] = {
@@ -951,17 +994,26 @@ tsf *LoadSoundFont (const char *pPath)
 
 void MIDI_RawOutByte (Bit8u data)
 {
-	if (!midi.available || s_pTsf == nullptr)
+	if (!midi.available)
 	{
 		return;
 	}
+
+	const bool usb = midi.handler == &s_UsbHandler;
 
 	// Realtime MIDI message (0xF8..0xFF): handled immediately without
 	// disturbing an in-progress Channel or SysEx message.
 	if (data >= 0xF8)
 	{
 		midi.rt_buf[0] = data;
-		PlayMidiMsg (midi.rt_buf);
+		if (usb)
+		{
+			s_UsbHandler.Send (0xF, midi.rt_buf, 1);
+		}
+		else
+		{
+			PlayMidiMsg (midi.rt_buf);
+		}
 		return;
 	}
 
@@ -970,7 +1022,16 @@ void MIDI_RawOutByte (Bit8u data)
 	{
 		if (!(data & 0x80))
 		{
-			if (midi.sysex.used < (SYSEX_SIZE - 1))
+			if (usb)
+			{
+				midi.sysex.buf[midi.sysex.used++] = data;
+				if (midi.sysex.used == 3)
+				{
+					s_UsbHandler.Send (0x4, midi.sysex.buf, 3);
+					midi.sysex.used = 0;
+				}
+			}
+			else if (midi.sysex.used < (SYSEX_SIZE - 1))
 			{
 				midi.sysex.buf[midi.sysex.used++] = data;
 			}
@@ -979,7 +1040,15 @@ void MIDI_RawOutByte (Bit8u data)
 		else
 		{
 			midi.sysex.buf[midi.sysex.used++] = 0xF7;
-			PlayMidiSysex (midi.sysex.buf, midi.sysex.used);
+			if (usb)
+			{
+				s_UsbHandler.Send (0x4 + midi.sysex.used, midi.sysex.buf,
+						   midi.sysex.used);
+			}
+			else
+			{
+				PlayMidiSysex (midi.sysex.buf, midi.sysex.used);
+			}
 		}
 	}
 
@@ -1001,8 +1070,22 @@ void MIDI_RawOutByte (Bit8u data)
 		midi.cmd_buf[midi.cmd_pos++] = data;
 		if (midi.cmd_pos >= midi.cmd_len)
 		{
-			PlayMidiMsg (midi.cmd_buf);
-			midi.cmd_pos = 1;	// Running status
+			if (usb)
+			{
+				const Bit8u cin = midi.status < 0xF0 ? midi.status >> 4
+					: midi.cmd_len == 1 ? 0x5 : midi.cmd_len;
+				s_UsbHandler.Send (cin, midi.cmd_buf, midi.cmd_len);
+			}
+			else
+			{
+				PlayMidiMsg (midi.cmd_buf);
+			}
+			midi.cmd_pos = 1;
+			// System Common cancels running status.
+			if (midi.status >= 0xF0)
+			{
+				midi.cmd_len = 0;
+			}
 		}
 	}
 }
@@ -1014,6 +1097,7 @@ bool MIDI_Available (void)
 
 static void MIDI_Destroy (Section * /*pSection*/)
 {
+	s_UsbHandler.Close ();
 	// Tear down the mixer channel and stop active voices, but keep s_pTsf
 	// cached in RAM so the second pass of check_variables() (mt32.romdir)
 	// does not reload the .sf2 file from the SD card.
@@ -1053,6 +1137,18 @@ void MIDI_Init (Section *pSection)
 	{
 		FreeSynth ();
 		BareLog (3, "MIDI: midiconfig is empty (no SoundFont configured)");
+		return;
+	}
+
+	if (strcasecmp (pConfig, "usb") == 0)
+	{
+		FreeSynth ();
+		midi.handler = &s_UsbHandler;
+		midi.available = true;
+		if (GetUsbMidiDevice () == nullptr)
+		{
+			BareLog (3, "MIDI: USB device umidi1 not detected; connect it before boot");
+		}
 		return;
 	}
 

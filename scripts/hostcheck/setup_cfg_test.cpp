@@ -268,6 +268,18 @@ int main (int argc, char **argv)
 		"US keymap removed KEYB line from [autoexec]");
 	Expect (Reloaded2.bCallAutoexecBat == false, "CALL C:\\AUTOEXEC.BAT removed cleanly");
 
+	bare_setup::TConfig UsbMidi = Reloaded2;
+	UsbMidi.SoundFont = "usb";
+	Expect (bare_setup::SaveModified (Paths, Reloaded2, UsbMidi, Summary),
+		"USB MIDI can be selected with Setup");
+	Expect (FileContains (DosboxPath.c_str (), "mpu401=intelligent")
+		&& FileContains (DosboxPath.c_str (), "midiconfig=usb"),
+		"Setup enables MPU-401 and selects USB MIDI");
+	bare_setup::TConfig ReloadedUsb;
+	bare_setup::LoadAll (Paths, ReloadedUsb, SoundFonts, bHasWifiFw);
+	Expect (!bare_setup::ComputeDiff (UsbMidi, ReloadedUsb).Any (),
+		"USB MIDI settings survive a save and reload");
+
 	// 4. Per-board optimized defaults
 	std::printf ("valores optimizados por placa\n");
 	bare_setup::TConfig Def = Reloaded2;
