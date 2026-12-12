@@ -223,17 +223,27 @@ inline void NoteAnnounced (TState &State, unsigned nPort, unsigned long long nNo
 
 /// \brief The libretro device id for a port, as plain integers.
 ///
-/// RETRO_DEVICE_NONE is 0 and RETRO_DEVICE_JOYPAD is 1 in libretro.h.  Kept as
-/// integers here so this header needs no libretro.h, with a static_assert at
-/// the call site (bare_libretro.cpp) that the real enum still agrees - if the
-/// numbers ever drift, that is a compile error there and not a wrong device
-/// silently passed to the core.
+/// RETRO_DEVICE_NONE is 0 and dosbox-core's RETRO_DEVICE_JOYSTICK is
+/// RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1) = ((1 + 1) << 8) | 5 = 517
+/// (libretro/src/libretro.cpp:51, libretro.h:102,149).
+///
+/// Why JOYSTICK and not JOYPAD: in dosbox-core (libretro_input.cpp:860-888),
+/// RETRO_DEVICE_JOYPAD sets `gamepad[0] = true`, which only reads the digital
+/// D-pad (`addDpad`) and ignores the left analog stick completely.
+/// RETRO_DEVICE_JOYSTICK sets `gamepad[0] = false`, which wires `add2Axes`
+/// (left stick + our D-pad fallback, plus right-stick emulated mouse when
+/// `joystick_force_2axis=true`) or `add4Axes` (when `joystick_force_2axis=false`).
+///
+/// Kept as plain integers here so this header needs no libretro.h, with a
+/// static_assert at the call site (bare_libretro.cpp) that the real macro still
+/// agrees - if the numbers ever drift, that is a compile error there and not a
+/// wrong device silently passed to the core.
+constexpr unsigned DeviceNone     = 0;
+constexpr unsigned DeviceJoystick = ((1u + 1u) << 8) | 5u;
+
 inline unsigned DeviceFor (bool bPadPresent)
 {
-	return bPadPresent ? 1u : 0u;
+	return bPadPresent ? DeviceJoystick : DeviceNone;
 }
-
-constexpr unsigned DeviceNone = 0;
-constexpr unsigned DeviceGamepad = 1;
 
 } // namespace bare_portorder

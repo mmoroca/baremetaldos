@@ -168,7 +168,7 @@ struct TConfig
 
 	// Video / Audio / Joystick
 	std::string Machine = "svga_s3";
-	std::string Joystick = "none";
+	std::string Joystick = "auto";
 	std::string SbType = "sb16";
 	// Read-only hardware resources loaded from dosbox.conf (displayed in Setup
 	// so users know what to pick in DOS game SETUP.EXE; never overwritten here).
@@ -1170,13 +1170,18 @@ inline TDiff ComputeDiff (const TConfig &A, const TConfig &B)
 		       || (B.nNetMode == NET_MODE_STATIC
 			   && (A.IP != B.IP || A.Netmask != B.Netmask || A.Gateway != B.Gateway)));
 
-	// Also update cmdline.txt if the user enabled boot_log (quiet/auto) while
-	// cmdline.txt still had loglevel < 3 (which would filter out all LogNotice
-	// lines before they reach SD:/dosbox.log).
+	// Keep cmdline.txt's Circle loglevel in sync with boot_log:
+	//   - boot_log = off        -> loglevel=0 (silent Circle boot; panics still show)
+	//   - boot_log = quiet|auto -> promote loglevel < 3 to loglevel=4 so Circle
+	//     and BM-DOS LogNotice lines reach screen and SD:/dosbox.log.
+	const bool bNeedLogLevelSync =
+		(B.nBootLog == 0 && B.nCmdlineLogLevel != 0)
+		|| (B.nBootLog != 0 && B.nCmdlineLogLevel < 3);
+
 	D.bCmdline = (A.nWidth != B.nWidth || A.nHeight != B.nHeight
 		      || !EqualsIgnoreCase (A.Keymap, B.Keymap)
 		      || A.nSocMaxTemp != B.nSocMaxTemp
-		      || (B.nBootLog != 0 && B.nCmdlineLogLevel < 3));
+		      || bNeedLogLevelSync);
 
 	D.bConfigTxt = (A.bDisableOverscan != B.bDisableOverscan);
 
@@ -1311,10 +1316,16 @@ inline bool SaveCmdlineTxt (const char *pPath, unsigned nWidth, unsigned nHeight
 		Tokens.push_back (NewTok);
 	};
 
-	// When boot_log is enabled (quiet/auto), ensure Circle's loglevel is at
-	// least 3 (LogNotice) by promoting loglevel < 3 (or missing) to loglevel=4
-	// so SD:/dosbox.log receives all BM-DOS status, governor, audio and pace lines.
-	if (nBootLog != 0)
+	// Synchronise Circle's cmdline.txt loglevel with boot_log:
+	//   - boot_log = off (0): set loglevel=0 so Circle does not print boot lines
+	//     to tty1 before BM-DOS draws the welcome box (LogPanic still prints).
+	//   - boot_log = quiet|auto (1|2): ensure loglevel >= 3 by promoting < 3 (or
+	//     missing) to loglevel=4 so SD:/dosbox.log receives all Notice/Debug lines.
+	if (nBootLog == 0)
+	{
+		SetToken ("loglevel=", "loglevel=0");
+	}
+	else
 	{
 		bool bFoundLL = false;
 		for (std::string &Tok : Tokens)
@@ -1852,7 +1863,7 @@ inline void ApplyOptimizedDefaults (TConfig &Cfg, const char *pBoardName)
 	Cfg.bUmb = true;
 
 	Cfg.Machine = "svga_s3";
-	Cfg.Joystick = "none";
+	Cfg.Joystick = "auto";
 	Cfg.SbType = "sb16";
 	Cfg.bPcSpeaker = true;
 	Cfg.bGus = false;

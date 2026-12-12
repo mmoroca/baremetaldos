@@ -248,6 +248,13 @@ constexpr TVariable VARIABLES[] =
 	// libretro.cpp:875 overwrites [ipx] ipx= in dosbox.conf with "false" if
 	// [ipx] is omitted.
 	{ "ipx",			"true" },
+	// BM-DOS runs with a physical USB keyboard and mouse; disable dosbox-core's
+	// built-in virtual keyboard overlay so Select on a gamepad does not open it.
+	{ "vkbd_enabled",		"false" },
+	// Default gamepad mode is 2-axis/2-button + right-stick emulated mouse.
+	// bare_libretro.cpp overrides this to "false" when dosbox.conf selects a
+	// 4-axis joysticktype (4axis / 4axis_2 / fcs / ch).
+	{ "joystick_force_2axis",	"true" },
 };
 
 constexpr unsigned VariableCount = sizeof VARIABLES / sizeof VARIABLES[0];

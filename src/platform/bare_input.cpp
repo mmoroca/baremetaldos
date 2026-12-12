@@ -31,6 +31,7 @@
 // (at your option) any later version.
 //
 #include "bare_env.h"
+#include "bare_gamepad_map.h"
 #include "bare_hid_diff.h"
 
 #include "libretro.h"
@@ -316,169 +317,91 @@ void MouseStatusHandler (unsigned nButtons, int nDisplacementX, int nDisplacemen
 // ends up as button 1, which is what a player expects.
 constexpr unsigned MaxPads = 2;		// DOSBox's game port has two
 
+static_assert (bare_gamepad::RETRO_BIT_B      == RETRO_DEVICE_ID_JOYPAD_B,      "RETRO_BIT_B mismatch");
+static_assert (bare_gamepad::RETRO_BIT_Y      == RETRO_DEVICE_ID_JOYPAD_Y,      "RETRO_BIT_Y mismatch");
+static_assert (bare_gamepad::RETRO_BIT_SELECT == RETRO_DEVICE_ID_JOYPAD_SELECT, "RETRO_BIT_SELECT mismatch");
+static_assert (bare_gamepad::RETRO_BIT_START  == RETRO_DEVICE_ID_JOYPAD_START,  "RETRO_BIT_START mismatch");
+static_assert (bare_gamepad::RETRO_BIT_UP     == RETRO_DEVICE_ID_JOYPAD_UP,     "RETRO_BIT_UP mismatch");
+static_assert (bare_gamepad::RETRO_BIT_DOWN   == RETRO_DEVICE_ID_JOYPAD_DOWN,   "RETRO_BIT_DOWN mismatch");
+static_assert (bare_gamepad::RETRO_BIT_LEFT   == RETRO_DEVICE_ID_JOYPAD_LEFT,   "RETRO_BIT_LEFT mismatch");
+static_assert (bare_gamepad::RETRO_BIT_RIGHT  == RETRO_DEVICE_ID_JOYPAD_RIGHT,  "RETRO_BIT_RIGHT mismatch");
+static_assert (bare_gamepad::RETRO_BIT_A      == RETRO_DEVICE_ID_JOYPAD_A,      "RETRO_BIT_A mismatch");
+static_assert (bare_gamepad::RETRO_BIT_X      == RETRO_DEVICE_ID_JOYPAD_X,      "RETRO_BIT_X mismatch");
+static_assert (bare_gamepad::RETRO_BIT_L      == RETRO_DEVICE_ID_JOYPAD_L,      "RETRO_BIT_L mismatch");
+static_assert (bare_gamepad::RETRO_BIT_R      == RETRO_DEVICE_ID_JOYPAD_R,      "RETRO_BIT_R mismatch");
+static_assert (bare_gamepad::RETRO_BIT_L2     == RETRO_DEVICE_ID_JOYPAD_L2,     "RETRO_BIT_L2 mismatch");
+static_assert (bare_gamepad::RETRO_BIT_R2     == RETRO_DEVICE_ID_JOYPAD_R2,     "RETRO_BIT_R2 mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_A     == GamePadButtonA,                "CIRCLE_BTN_A mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_B     == GamePadButtonB,                "CIRCLE_BTN_B mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_X     == GamePadButtonX,                "CIRCLE_BTN_X mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_Y     == GamePadButtonY,                "CIRCLE_BTN_Y mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_LB    == GamePadButtonLB,               "CIRCLE_BTN_LB mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_RB    == GamePadButtonRB,               "CIRCLE_BTN_RB mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_LT    == GamePadButtonLT,               "CIRCLE_BTN_LT mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_RT    == GamePadButtonRT,               "CIRCLE_BTN_RT mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_UP    == GamePadButtonUp,               "CIRCLE_BTN_UP mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_RIGHT == GamePadButtonRight,            "CIRCLE_BTN_RIGHT mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_DOWN  == GamePadButtonDown,             "CIRCLE_BTN_DOWN mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_LEFT  == GamePadButtonLeft,             "CIRCLE_BTN_LEFT mismatch");
+static_assert (bare_gamepad::CIRCLE_BTN_START == GamePadButtonStart,            "CIRCLE_BTN_START mismatch");
+
 CUSBGamePadDevice *s_pPads[MaxPads] = {};
+bool s_bPadKnown[MaxPads] = {};
 unsigned s_nPads = 0;
 
-// The pad state, already in libretro's units.  Kept as one bitmask plus four
-// axes rather than as a pointer to Circle's struct: the status handler runs
-// from the USB task, and reading a struct that another task is rewriting is
-// exactly the kind of shared state this port avoids everywhere else.
+// The pad state, already in libretro's units.  Updated from Circle's USB
+// interrupt/status handler and read from task level via atomic loads/stores.
 u32 s_nPadButtons = 0;		// RETRO_DEVICE_ID_JOYPAD_* bits
-int s_nPadAxis[4] = {};		// -32768..32767, in order X, Y, X2, Y2
+s16 s_nPadAxis[4] = {};		// -32767..32767, in order X, Y, X2, Y2
+bool s_bPadFourAxis = false;	// FALSE = 2-axis + right-stick mouse; TRUE = 4-axis
 unsigned s_nPadLastInput = 0;	// for the one-time "this pad works" log
-
-/// \brief Read one Circle gamepad axis, scaled to libretro units.
-int PadAxisValue (const TGamePadState *pState, unsigned nIndex)
-{
-	if (pState == nullptr || static_cast<int> (nIndex) >= pState->naxes)
-	{
-		return 0;
-	}
-
-	const int nValue = pState->axes[nIndex].value;
-	const int nMin = pState->axes[nIndex].minimum;
-	const int nMax = pState->axes[nIndex].maximum;
-	if (nMax <= nMin)
-	{
-		return 0;
-	}
-
-	// Map [min, max] onto libretro's [-32768, 32767], with the pad's own
-	// centre - not mid-range - as zero.  A stick that reports 0 at rest and
-	// -32768..32767 has its centre at (-32768+32767)/2 = 0, so this is a
-	// no-op for those; a pad that reports 0..255 gets 127.5 as its centre and
-	// this is what stops every axis reading "half pressed" at rest.
-	const int nCentre = (nMin + nMax) / 2;
-	const int nHalf = (nMax - nMin) / 2;
-	if (nHalf == 0)
-	{
-		return 0;
-	}
-
-	long nScaled = static_cast<long> (nValue - nCentre) * 32767 / nHalf;
-	if (nScaled > 32767)
-	{
-		nScaled = 32767;
-	}
-	else if (nScaled < -32768)
-	{
-		nScaled = -32768;
-	}
-
-	// Dead zone, because a stick at rest on a real pad never reports exactly
-	// centre, and a DOS joystick has no dead zone of its own: without this the
-	// emulated stick drifts and games that calibrate on start-up calibrate
-	// against the drift.
-	if (nScaled > -2000 && nScaled < 2000)
-	{
-		return 0;
-	}
-
-	return static_cast<int> (nScaled);
-}
 
 void GamePadStatusHandler (unsigned nDeviceIndex, const TGamePadState *pState)
 {
-	(void) nDeviceIndex;
-
 	if (pState == nullptr)
 	{
 		return;
 	}
 
-	u32 nButtons = 0;
+	bare_gamepad::TInput In {};
+	In.bKnown = (nDeviceIndex < MaxPads) ? __atomic_load_n (&s_bPadKnown[nDeviceIndex], __ATOMIC_RELAXED) : false;
 
-	// The two face buttons that are "DOS button 1 and 2".  Both the digital
-	// button mask and the analog button axes are consulted: a pad with
-	// analogue triggers reports them as axes and not as buttons, and a pad
-	// with plain buttons reports them in the mask.  Either way the emulated
-	// joystick sees a button.
-	const u32 nDigital = pState->buttons;
-	if (nDigital & GamePadButtonB)
+	const unsigned nRawAxes = pState->naxes > 0 ? static_cast<unsigned> (pState->naxes) : 0u;
+	In.nAxes = nRawAxes <= bare_gamepad::MAX_INPUT_AXES ? nRawAxes : bare_gamepad::MAX_INPUT_AXES;
+	for (unsigned i = 0; i < In.nAxes; i++)
 	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_B;
-	}
-	if (nDigital & GamePadButtonA)
-	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_A;
-	}
-	if (nDigital & GamePadButtonY)
-	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_Y;
-	}
-	if (nDigital & GamePadButtonX)
-	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_X;
-	}
-	if (nDigital & GamePadButtonLB)
-	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_L;
-	}
-	if (nDigital & GamePadButtonRB)
-	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_R;
-	}
-	if (nDigital & GamePadButtonStart)
-	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_START;
-	}
-	if (nDigital & GamePadButtonSelect)
-	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_SELECT;
+		In.Axes[i].nValue = pState->axes[i].value;
+		In.Axes[i].nMin   = pState->axes[i].minimum;
+		In.Axes[i].nMax   = pState->axes[i].maximum;
 	}
 
-	// The d-pad, as the *same* axes as the left stick.  Many DOS games read
-	// the joystick as a set of four switches and are much happier with a
-	// digital full-deflection value than with an analogue ramp; and a pad
-	// whose stick is drifting is still playable with the d-pad.
-	if (nDigital & GamePadButtonUp)
-	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_UP;
-	}
-	if (nDigital & GamePadButtonDown)
-	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_DOWN;
-	}
-	if (nDigital & GamePadButtonLeft)
-	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_LEFT;
-	}
-	if (nDigital & GamePadButtonRight)
-	{
-		nButtons |= 1u << RETRO_DEVICE_ID_JOYPAD_RIGHT;
-	}
+	In.nHats           = pState->nhats > 0 ? static_cast<unsigned> (pState->nhats) : 0u;
+	In.nHat0           = In.nHats > 0 ? pState->hats[0] : -1;
+	In.nButtons        = pState->nbuttons > 0 ? static_cast<unsigned> (pState->nbuttons) : 0u;
+	In.nDigitalButtons = pState->buttons;
 
-#if 0
-	// Not enabled: the hat is kept as the digital buttons above, and Circle's
-	// DS4 driver already folds the hat into m_State.buttons (see
-	// usbgamepadps4.cpp, hat2buttons).  A pad that only reports hats - which
-	// some do - would need this; it is written down rather than guessed at.
-	if (pState->nhats > 0)
+	const bool bFourAxis = __atomic_load_n (&s_bPadFourAxis, __ATOMIC_RELAXED);
+	const bare_gamepad::TOutput Out = bare_gamepad::MapGamepad (In, bFourAxis);
+
+	__atomic_store_n (&s_nPadButtons, Out.nRetroButtons, __ATOMIC_RELAXED);
+	for (unsigned i = 0; i < 4; i++)
 	{
+		__atomic_store_n (&s_nPadAxis[i], static_cast<s16> (Out.Axis[i]), __ATOMIC_RELAXED);
 	}
-#endif
-
-	s_nPadButtons = nButtons;
-
-	// Axes: left stick first, then right.  Frame of reference is already
-	// what libretro expects (X right, Y down), because that is the sign the
-	// pads report.
-	s_nPadAxis[0] = PadAxisValue (pState, GamePadAxisLeftX);
-	s_nPadAxis[1] = PadAxisValue (pState, GamePadAxisLeftY);
-	s_nPadAxis[2] = PadAxisValue (pState, GamePadAxisRightX);
-	s_nPadAxis[3] = PadAxisValue (pState, GamePadAxisRightY);
 
 	// One line, the first time anything at all is pressed or moved.  This is
 	// the check that separates "the pad is attached" from "the pad is
 	// attached and its reports are arriving", and it costs nothing after the
 	// first event.
-	if (s_nPadLastInput == 0 && (nButtons != 0 || s_nPadAxis[0] != 0
-				     || s_nPadAxis[1] != 0))
+	if (__atomic_load_n (&s_nPadLastInput, __ATOMIC_RELAXED) == 0
+	    && (Out.nRetroButtons != 0 || Out.Axis[0] != 0 || Out.Axis[1] != 0
+		|| Out.Axis[2] != 0 || Out.Axis[3] != 0))
 	{
-		s_nPadLastInput = 1;
+		__atomic_store_n (&s_nPadLastInput, 1u, __ATOMIC_RELAXED);
 		CLogger::Get ()->Write (FromInput, LogNotice,
-					"gamepad: input received (buttons 0x%X, axis %d %d)",
-					nButtons, s_nPadAxis[0], s_nPadAxis[1]);
+					"gamepad: input received (buttons 0x%X, L %d %d, R %d %d)",
+					Out.nRetroButtons, Out.Axis[0], Out.Axis[1],
+					Out.Axis[2], Out.Axis[3]);
 	}
 }
 
@@ -497,33 +420,58 @@ void ScanGamepads (void)
 			continue;
 		}
 
-		boolean bKnown = FALSE;
+		boolean bAlreadyAttached = FALSE;
 		for (unsigned i = 0; i < s_nPads; i++)
 		{
 			if (s_pPads[i] == pPad)
 			{
-				bKnown = TRUE;
+				bAlreadyAttached = TRUE;
 			}
 		}
 
-		if (bKnown || s_nPads >= MaxPads)
+		if (bAlreadyAttached || s_nPads >= MaxPads)
 		{
 			continue;
 		}
 
+		const bool bIsKnown = (pPad->GetProperties () & GamePadPropertyIsKnown) != 0;
+		__atomic_store_n (&s_bPadKnown[nIndex - 1], bIsKnown, __ATOMIC_RELEASE);
+
 		s_pPads[s_nPads++] = pPad;
 		pPad->RegisterStatusHandler (GamePadStatusHandler);
 
-		// As with the mice: the name is the diagnosis.  "upad1" means Circle
-		// classified it as a gamepad; nothing at all means the USB stack did
-		// not, and then no amount of input mapping will help.
+		// As with the mice: the name and classification ("known" vs "generic HID")
+		// are the diagnosis.  Log initial axis ranges too so any non-standard HID
+		// descriptor is visible in dosbox.log without a serial cable.
 		const TGamePadState *pInit = pPad->GetInitialState ();
 		CLogger::Get ()->Write (FromInput, LogNotice,
-					"USB gamepad attached as %s (%d axes, %d hats, %d buttons)",
+					"USB gamepad attached as %s (%s, %d axes, %d hats, %d buttons)",
 					Name,
+					bIsKnown ? "known" : "generic HID",
 					pInit != nullptr ? pInit->naxes : 0,
 					pInit != nullptr ? pInit->nhats : 0,
 					pInit != nullptr ? pInit->nbuttons : 0);
+		if (pInit != nullptr && pInit->naxes > 0)
+		{
+			const int nShow = pInit->naxes < 4 ? pInit->naxes : 4;
+			char AxisBuf[128];
+			unsigned nPos = 0;
+			for (int i = 0; i < nShow; i++)
+			{
+				const int nWritten = snprintf (
+					AxisBuf + nPos, sizeof AxisBuf - nPos,
+					"%sa%d=[%d..%d](%d)",
+					i > 0 ? " " : "", i,
+					pInit->axes[i].minimum, pInit->axes[i].maximum,
+					pInit->axes[i].value);
+				if (nWritten > 0 && static_cast<unsigned> (nWritten) < sizeof AxisBuf - nPos)
+				{
+					nPos += static_cast<unsigned> (nWritten);
+				}
+			}
+			CLogger::Get ()->Write (FromInput, LogNotice,
+						"USB gamepad %s initial axes: %s", Name, AxisBuf);
+		}
 	}
 }
 
@@ -737,37 +685,17 @@ unsigned BareInputGamepads (void)
 	return s_nPads;
 }
 
+void BareInputSetGamepadFourAxis (boolean bFourAxis)
+{
+	__atomic_store_n (&s_bPadFourAxis, bFourAxis != FALSE, __ATOMIC_RELAXED);
+}
+
 extern "C" u32 BareJoypadBits (void)
 {
-	u32 nBits = s_nPadButtons;
-
-	// The d-pad does double duty: the digital directions *and* full deflection
-	// on the left stick.  Done here rather than in the status handler so that
-	// it is one place and so that a pad which only sends the hat still drives
-	// the axes.  Full deflection is 32767, which is what a DOS joystick reads
-	// as "all the way over".
-	if (s_nPadAxis[0] == 0 && s_nPadAxis[1] == 0)
-	{
-		if (nBits & (1u << RETRO_DEVICE_ID_JOYPAD_LEFT))
-		{
-			s_nPadAxis[0] = -32768;
-		}
-		else if (nBits & (1u << RETRO_DEVICE_ID_JOYPAD_RIGHT))
-		{
-			s_nPadAxis[0] = 32767;
-		}
-
-		if (nBits & (1u << RETRO_DEVICE_ID_JOYPAD_UP))
-		{
-			s_nPadAxis[1] = -32768;
-		}
-		else if (nBits & (1u << RETRO_DEVICE_ID_JOYPAD_DOWN))
-		{
-			s_nPadAxis[1] = 32767;
-		}
-	}
-
-	return nBits;
+	// Pure atomic read: D-pad/hat folding onto Axis[0..1] now lives inside
+	// bare_gamepad::MapGamepad() so axes always return cleanly to 0 on release
+	// without mutating shared state from the consumer.
+	return __atomic_load_n (&s_nPadButtons, __ATOMIC_RELAXED);
 }
 
 extern "C" s16 BareJoypadAxis (unsigned nIndex, unsigned nId)
@@ -797,5 +725,5 @@ extern "C" s16 BareJoypadAxis (unsigned nIndex, unsigned nId)
 
 	// s16 and not int16_t: see the note in bare_env.h - this file cannot
 	// assume <cstdint>, and Circle's s16 is the same type libretro specifies.
-	return static_cast<s16> (s_nPadAxis[nSlot]);
+	return __atomic_load_n (&s_nPadAxis[nSlot], __ATOMIC_RELAXED);
 }

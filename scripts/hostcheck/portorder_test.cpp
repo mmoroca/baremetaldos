@@ -181,8 +181,9 @@ int main (void)
 	// --- 6  the ids -------------------------------------------------------
 	{
 		Expect (DeviceNone == 0, "RETRO_DEVICE_NONE es 0");
-		Expect (DeviceGamepad == 1, "RETRO_DEVICE_JOYPAD es 1");
-		Expect (DeviceFor (true) == DeviceGamepad, "con mando se pide JOYPAD");
+		Expect (DeviceJoystick == 517u,
+			"RETRO_DEVICE_JOYSTICK es SUBCLASS(ANALOG, 1) = ((1+1)<<8)|5 = 517");
+		Expect (DeviceFor (true) == DeviceJoystick, "con mando se pide JOYSTICK");
 		Expect (DeviceFor (false) == DeviceNone, "sin mando se pide NONE");
 		Expect (Ports == 1, "este port solo anuncia el puerto 0");
 	}

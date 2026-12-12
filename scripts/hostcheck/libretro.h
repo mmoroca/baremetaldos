@@ -114,6 +114,10 @@ enum retro_device_id
 	RETRO_DEVICE_ID_MOUSE_MIDDLE = 6
 };
 
+#define RETRO_DEVICE_TYPE_SHIFT         8
+#define RETRO_DEVICE_MASK               ((1 << RETRO_DEVICE_TYPE_SHIFT) - 1)
+#define RETRO_DEVICE_SUBCLASS(base, id) (((id + 1) << RETRO_DEVICE_TYPE_SHIFT) | base)
+
 enum retro_device
 {
 	RETRO_DEVICE_NONE = 0,

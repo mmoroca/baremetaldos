@@ -72,6 +72,7 @@ Want to build it yourself? See [Building from scratch](#building-from-scratch).
 - [Networking and IPX](#networking-and-ipx)
 - [CD and floppy images (`IMGMOUNT`)](#cd-and-floppy-images-imgmount)
 - [Keys](#keys)
+- [USB gamepads](#usb-gamepads)
 - [The status panel](#the-status-panel)
 - [How it works](#how-it-works)
 - [Tests](#tests)
@@ -931,6 +932,28 @@ written, and there is no filesystem check on a bare metal Pi to repair it
 afterwards. `Ctrl+F9` flushes the card, says so on the panel, and only then says
 it is safe to cut the power. If the flush fails, it says that instead, with the
 card's own error code.
+
+## USB gamepads
+
+BM-DOS supports both Circle's known USB controllers (Xbox 360/One, PlayStation,
+Switch, 8BitDo) and generic USB HID gamepads (such as 2-axis SNES-style USB
+pads). The behaviour follows `joysticktype` in `[joystick]` of
+`/dosbox/dosbox.conf` (also selectable in **BM-DOS Setup -> Video/Audio ->
+Joystick**):
+
+| `joysticktype` | DOS game port | Controls |
+|---|---|---|
+| **`auto` / `2axis`** *(default)* | 2 axes, **2 buttons only** (buttons 0 & 1) | **Left stick & D-pad:** axes 1/2. **Buttons:** only 2 DOS buttons are exposed (Xbox `A`/`B`; on 4-button SNES USB pads, `X`/`Y` mirror `A`/`B` so both common USB wirings work). **Emulated mouse:** right stick moves the cursor, `R`/`RB` = left click, `L`/`LB` = right click, `LT`/`L2` = faster, `RT`/`R2` = slower. |
+| **`4axis`** *(or `4axis_2`, `fcs`, `ch`)* | 4 axes, **4 buttons** (buttons 0–3) | **Left stick & D-pad:** axes 1/2. **Right stick:** axes 3/4. **Face buttons** (`A`/`B`/`X`/`Y` on Xbox/PS or the 4 face buttons on SNES USB pads): all 4 DOS buttons independently. **Mouse emulation is disabled.** |
+| **`none`** | disabled | Game port stays off even if a USB gamepad is connected. |
+
+> **Tip:** Even with a 2-axis SNES-style USB pad, switching **Joystick** to
+> `4axis` in **BM-DOS Setup** unlocks all **4 face buttons** in DOS games that
+> support 4-button gamepads (such as *Jazz Jackrabbit*) and disables mouse
+> emulation on `L`/`R`.
+
+The built-in libretro virtual keyboard is disabled (BM-DOS assumes a physical
+USB keyboard and mouse), and there is no interactive keymapper.
 
 ## The status panel
 

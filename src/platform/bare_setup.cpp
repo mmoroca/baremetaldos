@@ -471,8 +471,10 @@ static std::vector<TMenuItem> BuildTabItems (const TSetupState &S)
 			 "vgaonly/ega/cga/tandy/hercules: older adapters.");
 		AddItem (ITEM_ENUM, ID_JOYSTICK, "Joystick",
 			 C.Joystick,
-			 "Initial DOS game port mode in dosbox.conf.\n"
-			 "Note: a connected USB gamepad automatically enables the 2-axis game port at runtime.");
+			 "DOS game port mode in [joystick] of dosbox.conf:\n"
+			 "auto / 2axis: 2 axes + 2 buttons (left stick & D-pad), right stick + RB/LB emulate mouse.\n"
+			 "4axis: 4 axes + 4 buttons (A/B/X/Y), mouse emulation disabled.\n"
+			 "none: disable emulated game port.");
 		AddHeader ("Sound & MIDI (dosbox.conf)");
 		AddItem (ITEM_ENUM, ID_SBTYPE, "Sound Blaster",
 			 C.SbType,

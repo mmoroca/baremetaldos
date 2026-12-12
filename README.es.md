@@ -72,6 +72,7 @@ DOS); más detalles en [Red e IPX](#red-e-ipx).
 - [Red e IPX](#red-e-ipx)
 - [Imágenes de CD y de disquete (`IMGMOUNT`)](#imágenes-de-cd-y-de-disquete-imgmount)
 - [Teclas](#teclas)
+- [Mandos USB](#mandos-usb)
 - [El panel de estado](#el-panel-de-estado)
 - [Cómo funciona](#cómo-funciona)
 - [Pruebas](#pruebas)
@@ -943,6 +944,28 @@ montaje o un fichero de partida a medio escribir, y en una Pi sin sistema operat
 comprobación de sistema de ficheros que lo arregle después. `Ctrl+F9` vacía la
 tarjeta, lo dice en el panel y sólo entonces dice que se puede cortar. Si el
 vaciado falla, dice eso en su lugar, con el código de error de la propia tarjeta.
+
+## Mandos USB
+
+BM-DOS soporta tanto mandos USB reconocidos por Circle (Xbox 360/One,
+PlayStation, Switch, 8BitDo) como mandos USB HID genéricos (por ejemplo, mandos
+USB tipo SNES de 2 ejes). El comportamiento sigue el ajuste `joysticktype` de
+`[joystick]` en `/dosbox/dosbox.conf` (también configurable en **BM-DOS Setup ->
+Video/Audio -> Joystick**):
+
+| `joysticktype` | Puerto de juegos DOS | Controles |
+|---|---|---|
+| **`auto` / `2axis`** *(por defecto)* | 2 ejes, **sólo 2 botones** (botones 0 y 1) | **Stick izquierdo y D-pad:** ejes 1/2. **Botones:** sólo se exponen 2 botones DOS (Xbox `A`/`B`; en mandos USB tipo SNES de 4 botones frontales, `X`/`Y` replican `A`/`B` para cubrir ambos cableados USB habituales). **Ratón emulado:** stick derecho mueve el puntero, `R`/`RB` = clic izquierdo, `L`/`LB` = clic derecho, `LT`/`L2` = más rápido, `RT`/`R2` = más lento. |
+| **`4axis`** *(o `4axis_2`, `fcs`, `ch`)* | 4 ejes, **4 botones** (botones 0–3) | **Stick izquierdo y D-pad:** ejes 1/2. **Stick derecho:** ejes 3/4. **Botones frontales** (`A`/`B`/`X`/`Y` en Xbox/PS o los 4 botones frontales en mandos USB tipo SNES): los 4 botones DOS por separado. **La emulación de ratón se desactiva.** |
+| **`none`** | desactivado | El puerto de juegos permanece desactivado aunque haya un mando USB conectado. |
+
+> **Consejo:** Incluso con un mando USB tipo SNES de 2 ejes, cambiar **Joystick**
+> a `4axis` en **BM-DOS Setup** desbloquea sus **4 botones frontales** de forma
+> independiente en juegos DOS que soportan 4 botones (como *Jazz Jackrabbit*) y
+> desactiva la emulación de ratón en `L`/`R`.
+
+El teclado virtual de libretro viene desactivado (BM-DOS está pensado para usarse
+con teclado y ratón físicos) y no hay keymapper interactivo.
 
 ## El panel de estado
 

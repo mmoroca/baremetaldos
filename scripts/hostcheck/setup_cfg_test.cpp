@@ -127,7 +127,7 @@ int main (int argc, char **argv)
 	Expect (Orig.nCycleStep == 2000, "cycleup=2000");
 	Expect (Orig.nMemSizeMB == 16, "memsize=16");
 	Expect (Orig.Machine == "svga_s3", "machine=svga_s3");
-	Expect (Orig.Joystick == "none", "joysticktype=none");
+	Expect (Orig.Joystick == "auto", "joysticktype=auto");
 	Expect (Orig.SbType == "sb16", "sbtype=sb16");
 	Expect (Orig.nSbBase == 0x220 && Orig.nSbIrq == 7 && Orig.nSbDma == 1 && Orig.nSbHdma == 5,
 		"SB resources A220 I7 D1 H5 loaded from sd/dosbox.conf");
@@ -340,6 +340,17 @@ int main (int argc, char **argv)
 			"Static IP with empty gateway round-trips cleanly");
 		Expect (EdgeReload.CpuCyclesRaw == "max",
 			"cycles=max still intact after reload");
+
+		// Switching boot_log back from auto (loglevel=4) to off must demote
+		// cmdline.txt to loglevel=0 even when no other cmdline token changed.
+		bare_setup::TConfig EdgeOff = EdgeReload;
+		EdgeOff.nBootLog = 0;
+		std::string OffSum;
+		Expect (bare_setup::SaveModified (Paths, EdgeReload, EdgeOff, OffSum),
+			"SaveModified boot_log auto -> off succeeds");
+		Expect (OffSum.find ("cmdline.txt") != std::string::npos
+			&& FileContains (CmdlinePath.c_str (), "loglevel=0"),
+			"boot_log=off demoted cmdline.txt loglevel=4 -> loglevel=0");
 	}
 
 	// 5. Validators & keymap-to-ASCII

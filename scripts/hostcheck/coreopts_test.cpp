@@ -282,6 +282,8 @@ static void TestAgainstCore (int argc, char **argv)
 		{ "CORE_OPT_CPU_CYCLES_MULTIPLIER_FINE",	"cpu_cycles_multiplier_fine" },
 		{ "CORE_OPT_CORE_VGA_REFRESH",		"vga_hz"		},
 		{ "CORE_OPT_IPX",			"ipx"			},
+		{ "CORE_OPT_VKBD_ENABLED",		"vkbd_enabled"		},
+		{ "CORE_OPT_JOYSTICK_FORCE_2AXIS",	"joystick_force_2axis"	},
 	};
 
 	unsigned nChecked = 0;
@@ -330,6 +332,14 @@ static void TestFence (void)
 	const char *pIpx = bare_coreopts::Lookup ("dosbox_core_ipx");
 	Expect (pIpx != nullptr && strcmp (pIpx, "true") == 0,
 		"dosbox_core_ipx es respondida como \"true\" (CoreOptionValue(bool)::toString)");
+
+	const char *pVkbd = bare_coreopts::Lookup ("dosbox_core_vkbd_enabled");
+	Expect (pVkbd != nullptr && strcmp (pVkbd, "false") == 0,
+		"dosbox_core_vkbd_enabled es respondida como \"false\" (sin teclado virtual)");
+
+	const char *pForce2 = bare_coreopts::Lookup ("dosbox_core_joystick_force_2axis");
+	Expect (pForce2 != nullptr && strcmp (pForce2, "true") == 0,
+		"dosbox_core_joystick_force_2axis es respondida como \"true\" por defecto");
 
 	// Unprefixed keys are NOT what libretro sends (CoreOptions prepends
 	// "dosbox_core_").  Rejecting them here catches the exact bug that hid

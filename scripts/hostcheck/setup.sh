@@ -290,6 +290,16 @@ cat > circle/usb/usbgamepad.h <<'EOF'
 #pragma once
 #include <circle/types.h>
 #include <circle/devicenameservice.h>
+enum TGamePadProperty
+{
+	GamePadPropertyIsKnown = BIT(0),
+	GamePadPropertyHasLED = BIT(1),
+	GamePadPropertyHasRGBLED = BIT(2),
+	GamePadPropertyHasRumble = BIT(3),
+	GamePadPropertyHasGyroscope = BIT(4),
+	GamePadPropertyHasTouchpad = BIT(5),
+	GamePadPropertyHasAlternativeMapping = BIT(6)
+};
 enum TGamePadButton
 {
 	GamePadButtonGuide = BIT(0),

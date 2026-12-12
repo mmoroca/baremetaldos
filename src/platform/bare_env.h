@@ -662,6 +662,10 @@ boolean BareInputHasGamepad (void);
 /// \brief Number of pads attached (0 if none).
 unsigned BareInputGamepads (void);
 
+/// \brief Select 4-axis/4-button gamepad mapping (TRUE) vs 2-axis/2-button +
+///        right-stick emulated mouse (FALSE, default).
+void BareInputSetGamepadFourAxis (boolean bFourAxis);
+
 /// \brief Current buttons, as a libretro RETRO_DEVICE_ID_JOYPAD_* bitmask.
 extern "C" u32 BareJoypadBits (void);
 

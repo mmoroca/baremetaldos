@@ -44,8 +44,9 @@ extern "C" boolean BareThreadAborted (void);
 #include <cstdio>
 #include <cstring>
 
-// The ordering rule for retro_set_controller_port_device().  Header only, no
-// dependencies, and check-portorder runs its state machine on the host.
+// The ordering rule for retro_set_controller_port_device() and pure-C++
+// gamepad / [joystick] conf helpers (host-tested without Circle).
+#include "bare_gamepad_map.h"
 #include "bare_portorder.h"
 
 // The core exports these.  Declared here rather than by including
@@ -117,6 +118,34 @@ boolean s_bUICapsLock = FALSE;
 // been told, and when.  See bare_portorder.h - the rule, the core code behind
 // it, and the boot it cost.
 bare_portorder::TState s_PortOrder = bare_portorder::NewState ();
+
+// Parsed from [joystick] joysticktype= in dosbox.conf at BareCoreLoadGame().
+bare_gamepad::EJoystickMode s_eJoystickMode = bare_gamepad::EJoystickMode::TwoAxis;
+
+bare_gamepad::EJoystickMode ReadJoystickModeFromConf (const char *pPath)
+{
+	bare_gamepad::EJoystickMode Mode = bare_gamepad::EJoystickMode::TwoAxis;
+	if (pPath == nullptr || *pPath == '\0')
+	{
+		return Mode;
+	}
+
+	FILE *pFile = std::fopen (pPath, "r");
+	if (pFile == nullptr)
+	{
+		return Mode;
+	}
+
+	bool bInJoystick = false;
+	char Line[256];
+	while (std::fgets (Line, sizeof Line, pFile) != nullptr)
+	{
+		bare_gamepad::ParseJoystickConfLine (bInJoystick, Line, Mode);
+	}
+
+	std::fclose (pFile);
+	return Mode;
+}
 
 char s_Message[MaxMessageLength + 1];
 u64 s_MessageDeadline = 0;		// in microseconds
@@ -993,6 +1022,13 @@ static bool BareEnvironment (unsigned cmd, void *data)
 		// still falls through to the core's default, which is what this port
 		// wants for the other forty.
 		auto *pVar = static_cast<retro_variable *> (data);
+		if (pVar != nullptr && pVar->key != nullptr
+		    && strcmp (pVar->key, "dosbox_core_joystick_force_2axis") == 0)
+		{
+			pVar->value = (s_eJoystickMode == bare_gamepad::EJoystickMode::FourAxis)
+				      ? "false" : "true";
+			return true;
+		}
 		const char *pValue = bare_coreopts::Lookup (pVar != nullptr ? pVar->key : nullptr);
 		if (pValue == nullptr)
 		{
@@ -1192,13 +1228,21 @@ boolean BareCoreLoadGame (const char *pImagePath)
 	// retro_load_game() and again on every video mode change - and there is
 	// one of those inside the load.
 	//
-	// Always a gamepad from the core's point of view: this port presents a
-	// modern pad with a d-pad and analogue sticks, which is RETRO_DEVICE_JOYPAD.
-	// RETRO_DEVICE_JOYSTICK would only give two axes and two buttons.
+	// Announce RETRO_DEVICE_JOYSTICK (SUBCLASS(ANALOG, 1)) rather than
+	// RETRO_DEVICE_JOYPAD: in dosbox-core, JOYPAD ignores the left analog stick,
+	// whereas JOYSTICK reads left stick (plus our D-pad fallback) and enables
+	// either 2-axis + right-stick emulated mouse (force_2axis=true) or full
+	// 4-axis/4-button mode (force_2axis=false) depending on [joystick] in
+	// dosbox.conf.
 	static_assert (RETRO_DEVICE_NONE == bare_portorder::DeviceNone,
 		       "libretro.h changed RETRO_DEVICE_NONE");
-	static_assert (RETRO_DEVICE_JOYPAD == bare_portorder::DeviceGamepad,
-		       "libretro.h changed RETRO_DEVICE_JOYPAD");
+	static_assert (RETRO_DEVICE_SUBCLASS (RETRO_DEVICE_ANALOG, 1)
+		       == bare_portorder::DeviceJoystick,
+		       "libretro.h changed RETRO_DEVICE_JOYSTICK");
+
+	s_eJoystickMode = ReadJoystickModeFromConf (pImagePath);
+	BareInputSetGamepadFourAxis (
+		s_eJoystickMode == bare_gamepad::EJoystickMode::FourAxis ? TRUE : FALSE);
 
 	InstallBMDOSText ();
 
@@ -1218,15 +1262,28 @@ boolean BareCoreLoadGame (const char *pImagePath)
 	{
 		bare_portorder::NoteLoaded (s_PortOrder);
 
-		const boolean bPad = BareInputHasGamepad () != FALSE;
+		const boolean bAllowed =
+			(s_eJoystickMode != bare_gamepad::EJoystickMode::None) ? TRUE : FALSE;
+		const boolean bPad =
+			(bAllowed && BareInputHasGamepad () != FALSE) ? TRUE : FALSE;
 		bare_portorder::SetPadPresent (s_PortOrder, 0, bPad != FALSE);
 
 		retro_set_controller_port_device (
 			0, bare_portorder::DeviceFor (bPad != FALSE));
 		bare_portorder::NoteAnnounced (s_PortOrder, 0, BareMicros ());
 
-		BareVideoStatusPrint (bPad ? "core: port 0 = gamepad"
-					  : "core: port 0 = none (no pad found)");
+		const char *pStatus = "core: port 0 = none (no pad found)";
+		if (!bAllowed)
+		{
+			pStatus = "core: port 0 = none (joysticktype=none)";
+		}
+		else if (bPad)
+		{
+			pStatus = (s_eJoystickMode == bare_gamepad::EJoystickMode::FourAxis)
+				  ? "core: port 0 = joystick (4-axis)"
+				  : "core: port 0 = joystick (2-axis + mouse emu)";
+		}
+		BareVideoStatusPrint (pStatus);
 	}
 
 	return TRUE;
@@ -1247,7 +1304,9 @@ void BareCoreRunFrame (void)
 	// rebuilds the core's whole input map, which is not something to do
 	// because one USB report arrived late.
 	{
-		const boolean bPadPresent = BareInputHasGamepad () != FALSE;
+		const boolean bPadPresent =
+			(s_eJoystickMode != bare_gamepad::EJoystickMode::None
+			 && BareInputHasGamepad () != FALSE) ? TRUE : FALSE;
 		bare_portorder::SetPadPresent (s_PortOrder, 0, bPadPresent != FALSE);
 
 		if (bare_portorder::Due (s_PortOrder, 0, BareMicros ())
@@ -1258,7 +1317,7 @@ void BareCoreRunFrame (void)
 			bare_portorder::NoteAnnounced (s_PortOrder, 0, BareMicros ());
 
 			BareVideoStatusPrint (bPadPresent
-					      ? "core: gamepad attached, port 0 = gamepad"
+					      ? "core: gamepad attached, port 0 = joystick"
 					      : "core: gamepad removed, port 0 = none");
 		}
 	}
