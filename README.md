@@ -70,6 +70,7 @@ Want to build it yourself? See [Building from scratch](#building-from-scratch).
 - [Configuration: `config.txt` and `dosbox.conf`](#configuration-configtxt-and-dosboxconf)
 - [MIDI with a SoundFont](#midi-with-a-soundfont)
 - [Networking and IPX](#networking-and-ipx)
+- [NE2000 and DOS TCP/IP](#ne2000-and-dos-tcpip)
 - [CD and floppy images (`IMGMOUNT`)](#cd-and-floppy-images-imgmount)
 - [Keys](#keys)
 - [USB gamepads](#usb-gamepads)
@@ -775,6 +776,47 @@ SF2 31559 KB: 3.2 MB/s, 9863 ms SD, 501 ms tsf (plain)
   beyond that.
 - **Output to an external MIDI module**: there is no serial or USB MIDI port.
 
+## NE2000 and DOS TCP/IP
+
+The emulated NE2000 uses I/O port `300h`, IRQ `3`, and the selected network
+interface's MAC address. Enable it in `/dosbox/dosbox.conf`, then reboot:
+
+```ini
+[ne2000]
+ne2000=true
+```
+
+Keep networking enabled in `boot.conf`. Use Ethernet, or configure onboard
+Wi-Fi in Setup's Network tab with your country, SSID and password.
+With `/wpa_supplicant.conf` present the guest uses Wi-Fi. Circle handles
+association and WPA authentication while mTCP handles the guest's IP traffic.
+Wait for `NE2000 Wi-Fi ready` in the status panel before running DHCP.
+The test image includes firmware for Raspberry Pi 3B and 3B+.
+Set `serial2=disabled` in the `[serial]` section to reserve IRQ 3 for NE2000.
+In this mode DOS owns the network interface's IP configuration.
+Circle's DHCP/static IP settings and IPX-over-UDP apply when NE2000 is disabled.
+
+With the Crynwr NE2000 packet driver and mTCP copied onto C:, run
+
+```dos
+C:\NET\NE2000.COM 0x60 3 0x300
+SET MTCPCFG=C:\MTCP\MTCP.CFG
+C:\MTCP\DHCP.EXE
+```
+
+Create `C:\MTCP\MTCP.CFG` with `packetint 0x60` and
+`hostname bmdos` on separate lines. DHCP adds the address, gateway and DNS
+settings. Add `C:\MTCP` to PATH, then use `PING <address>` or
+`FTP <server>`. mTCP's archive includes FTP server configuration samples.
+
+The network test image includes these packages and a `NETSTART` batch file
+that loads the driver and runs DHCP. Type `NETSTART` once after boot.
+
+For packet loss, compare `PING <gateway>` with `PING <local-PC>` and inspect
+`PKTTOOL STATS 0x60` before and after the test. A gateway can block ping replies,
+so also test a local machine that accepts ICMP. Retry DHCP by typing `DHCP`
+without loading the packet driver again.
+
 ## Networking and IPX
 
 BM-DOS includes Circle's TCP/IP stack (Ethernet and onboard Wi-Fi) and DOSBox's
@@ -1089,7 +1131,7 @@ make check           # include paths and headers only
 make distclean       # remove build/ and third_party/ (keeps opt/)
 ```
 
-`check-host` runs 18 targets:
+`check-host` includes these targets:
 
 | Target | What it checks |
 |---|---|
@@ -1101,6 +1143,7 @@ make distclean       # remove build/ and third_party/ (keeps opt/)
 | `check-logtee` | the buffered SD log mirror, re-entrancy and discard (`bare_logtee.cpp`) |
 | `check-net` | Ethernet/WLAN device selection, IPv4 formatting and panel states (`bare_net.cpp`) |
 | `check-sdlnet` | the IPX-over-UDP `SDL_net` shim against host sockets/stubs |
+| `check-ne2000` | NE2000 PROM, remote DMA, ring wrapping, transmit busy state, IRQs, queued frames and Circle/WPA isolation |
 | `check-scaling` | aspect ratio and screen usage of the scaler, per mode |
 | `check-dynarec` | the page-table walk that makes the JIT cache executable |
 | `check-coreopts` | the CPU cycles the frontend asks the core for |

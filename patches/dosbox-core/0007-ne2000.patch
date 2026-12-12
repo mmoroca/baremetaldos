@@ -1,0 +1,16 @@
+--- a/src/dosbox.cpp
++++ b/src/dosbox.cpp
+@@ -865,6 +865,13 @@
+ 	secprop->AddInitFunction(&MSCDEX_Init);
+ 	secprop->AddInitFunction(&DRIVES_Init);
+ 	secprop->AddInitFunction(&CDROM_Image_Init);
++#ifdef __circle__
++	extern void NE2000_Init(Section *);
++	secprop = control->AddSection_prop("ne2000", &NE2000_Init, false);
++	Pbool = secprop->Add_bool("ne2000", Property::Changeable::OnlyAtStart, false);
++	Pbool->Set_help("Emulate an NE2000 at 300h, IRQ 3, using the selected network interface. Restart BM-DOS after changing this setting.");
++#endif
++
+ #if C_IPX
+ 	secprop=control->AddSection_prop("ipx",&IPX_Init,true);
+ 	Pbool = secprop->Add_bool("ipx",Property::Changeable::WhenIdle, false);

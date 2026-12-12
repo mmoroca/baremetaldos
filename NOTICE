@@ -78,3 +78,9 @@ system underneath, and the reason to try it with DOSBox.
 The licence text of the GNU General Public License version 3, which governs
 this work, is in the file `LICENSE` at the root of this repository, verbatim
 and unmodified.
+
+The NE2000 adapter model in src/dosbox-stub/ne2000.cpp and ne2000.h
+is adapted from DOSBox-X (src/hardware/ne2000.cpp and include/ne2000.h),
+https://github.com/joncampbell123/dosbox-x/, retrieved 2026-12-12.
+It originates in Bochs and is copyright 2001-2002 MandrakeSoft S.A.,
+licensed LGPL-2.1 or later. See src/dosbox-stub/NE2000-COPYING.

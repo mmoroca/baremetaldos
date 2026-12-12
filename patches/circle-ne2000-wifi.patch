@@ -1,0 +1,133 @@
+--- a/include/circle/net/netsubsystem.h
++++ b/include/circle/net/netsubsystem.h
+@@ -45,6 +45,9 @@
+ 	
+ 	boolean Initialize (boolean bWaitForActivate = TRUE);
+ 
++	// Run the device and authentication layers while DOS owns IP/ARP.
++	boolean InitializeGuest (void);
++
+ 	void Process (void);
+ 
+ 	CNetConfig *GetConfig (void);
+@@ -68,6 +71,7 @@
+ 	CNetworkLayer	m_NetworkLayer;
+ 	CTransportLayer	m_TransportLayer;
+ 
++	boolean         m_bGuestMode;
+ 	boolean		m_bUseDHCP;
+ 	CDHCPClient    *m_pDHCPClient;
+ 
+--- a/lib/net/netsubsystem.cpp
++++ b/lib/net/netsubsystem.cpp
+@@ -32,6 +32,7 @@
+ 	m_LinkLayer (&m_Config, &m_NetDevLayer),
+ 	m_NetworkLayer (&m_Config, &m_LinkLayer),
+ 	m_TransportLayer (&m_Config, &m_NetworkLayer),
++	m_bGuestMode (FALSE),
+ 	m_bUseDHCP (pIPAddress == 0 ? TRUE : FALSE),
+ 	m_pDHCPClient (0)
+ {
+@@ -62,9 +63,16 @@
+ 	s_pThis = 0;
+ }
+ 
++boolean CNetSubSystem::InitializeGuest (void)
++{
++	m_bGuestMode = TRUE;
++	m_LinkLayer.EnableGuestFrames ();
++	return Initialize (FALSE);
++}
++
+ boolean CNetSubSystem::Initialize (boolean bWaitForActivate)
+ {
+-	m_bUseDHCP = m_Config.GetIPAddress ()->IsNull ();
++	m_bUseDHCP = !m_bGuestMode && m_Config.GetIPAddress ()->IsNull ();
+ 	m_Config.SetDHCP (m_bUseDHCP);
+ 
+ 	if (!m_NetDevLayer.Initialize (bWaitForActivate))
+@@ -122,6 +130,11 @@
+ 	m_NetDevLayer.Process ();
+ 
+ 	m_LinkLayer.Process ();
++
++	if (m_bGuestMode)
++	{
++		return;
++	}
+ 
+ 	m_NetworkLayer.Process ();
+ 
+--- a/include/circle/net/linklayer.h
++++ b/include/circle/net/linklayer.h
+@@ -64,6 +64,10 @@
+ 	CNetBuffer *Receive (void);
+ 
+ public:
++	// Guest frames retain their Ethernet header. EAPOL stays with hostap.
++	void EnableGuestFrames (void);
++	CNetBuffer *ReceiveGuestFrame (void);
++
+ 	boolean SendRaw (const void *pFrame, unsigned nLength);
+ 
+ 	// pBuffer must have size FRAME_BUFFER_SIZE
+@@ -93,6 +97,9 @@
+ 	CNetBufferQueue m_ARPRxQueue;
+ 	CNetBufferQueue m_IPRxQueue;
+ 
++	CNetBufferQueue m_GuestRxQueue;
++	boolean m_bGuestFrames;
++
+ 	CNetBufferQueue m_RawRxQueue;
+ 	u16 m_nRawProtocolType;
+ 
+--- a/lib/net/linklayer.cpp
++++ b/lib/net/linklayer.cpp
+@@ -29,6 +29,8 @@
+ 	m_pNetworkLayer (0),
+ 	m_pARPHandler (0),
+ 	m_IPRxQueue (TRUE),
++	m_GuestRxQueue (TRUE),
++	m_bGuestFrames (FALSE),
+ 	m_nRawProtocolType (0)
+ {
+ 	assert (m_pNetConfig != 0);
+@@ -90,6 +92,21 @@
+ 
+ 		TEthernetHeader *pHeader = (TEthernetHeader *) pNetBuffer->GetPtr ();
+ 		assert (pHeader != 0);
++
++		// EAPOL (802.1X) belongs to the WPA supplicant. Other complete
++		// Ethernet frames go to the guest, including its ARP and DHCP.
++		if (m_bGuestFrames && pHeader->nProtocolType != BE (0x888E))
++		{
++			if (nLength <= ETH_MAX_LEN && m_GuestRxQueue.GetNumEntries () < 32)
++			{
++				m_GuestRxQueue.Enqueue (pNetBuffer);
++			}
++			else
++			{
++				delete pNetBuffer;
++			}
++			continue;
++		}
+ 
+ 		CMACAddress MACAddressReceiver (pHeader->MACReceiver);
+ 		if (    MACAddressReceiver != *pOwnMACAddress
+@@ -208,6 +225,16 @@
+ 	return TRUE;
+ }
+ 
++void CLinkLayer::EnableGuestFrames (void)
++{
++	m_bGuestFrames = TRUE;
++}
++
++CNetBuffer *CLinkLayer::ReceiveGuestFrame (void)
++{
++	return m_GuestRxQueue.Dequeue ();
++}
++
+ CNetBuffer *CLinkLayer::Receive (void)
+ {
+ 	return m_IPRxQueue.Dequeue ();

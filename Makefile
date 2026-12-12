@@ -578,6 +578,7 @@ APP_SRCS := \
 	src/platform/bare_time.cpp \
 	src/platform/bare_logtee.cpp \
 	src/platform/bare_net.cpp \
+	src/platform/bare_ne2000.cpp \
 	src/platform/bare_sdlnet.cpp \
 	src/platform/bare_fs.cpp \
 	src/platform/bare_freespace.cpp \
@@ -589,6 +590,7 @@ APP_SRCS := \
 
 # DOSBox-core's libretro platform layer: the parts we keep.
 DOSBOX_PLATFORM_SRCS := \
+	src/dosbox-stub/ne2000.cpp \
 	$(DOSBOX_DIR)/libretro/src/CoreOptionCategory.cpp \
 	$(DOSBOX_DIR)/libretro/src/CoreOptionDefinition.cpp \
 	$(DOSBOX_DIR)/libretro/src/CoreOptionValue.cpp \
@@ -1418,6 +1420,10 @@ check-sdlnet:
 		scripts/hostcheck/sdlnet_test.cpp src/platform/bare_sdlnet.cpp
 	@./build/sdlnet_test
 
+.PHONY: check-ne2000
+check-ne2000:
+	@HOST_CXX="$(HOST_CXX)" DOSBOX_DIR="$(DOSBOX_DIR)" CIRCLEHOME="$(CIRCLEHOME)" sh scripts/hostcheck/check-ne2000.sh
+
 check-setup:
 	@mkdir -p build
 	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror \
@@ -1437,7 +1443,7 @@ check-input:
 # Everything that can be checked without the ARM toolchain, in the order that
 # makes failure cheapest to read: the contract, then our kernel, then the
 # config parser.  This is the target to run before a cross build.
-check-host: check-platform check-kernel check-bootconf check-logtee check-net check-sdlnet check-setup check-input check-scaling check-dynarec \
+check-host: check-platform check-kernel check-bootconf check-logtee check-net check-sdlnet check-ne2000 check-setup check-input check-scaling check-dynarec \
             check-coreopts check-status check-sf2reader check-resample check-storage \
             check-governor check-portorder check-dynarec-hook
 print-srcs:
