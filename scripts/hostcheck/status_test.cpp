@@ -62,6 +62,7 @@ static u32     *g_pPixels  = nullptr;
 static unsigned g_nWidth   = 0;
 static unsigned g_nHeight  = 0;
 static unsigned g_nPitch   = 0;
+static unsigned g_nCharHeight = 16;
 static unsigned g_nSetAreaCalls = 0;
 static CDisplay::TArea g_LastArea = { 0, 0, 0, 0 };
 static const void *g_pLastAreaPixels = nullptr;
@@ -142,7 +143,7 @@ u64 BareMicros (void)
 // row and two vertical edges, enough to see that a character was drawn at a
 // position and that it did not bleed into the row above or below.
 unsigned CCharGenerator::GetCharWidth (void) const { return 8; }
-unsigned CCharGenerator::GetCharHeight (void) const { return 16; }
+unsigned CCharGenerator::GetCharHeight (void) const { return g_nCharHeight; }
 const u8 *CCharGenerator::GetCharPointer (char) const { return nullptr; }
 u32 CCharGenerator::GetPixelLine (char, unsigned nLine) const
 {
@@ -571,6 +572,29 @@ int main (void)
 		BareVideoFooterSetMode (4u);
 		Check (!BareVideoFooterVisible () && BareVideoFooterMode () == 0u,
 		       "footer modo fuera de rango vuelve a 0 (oculto)");
+	}
+
+	// Circle's 8x16 font includes three extra rows per cell. At 640x480,
+	// the Setup grid starts at pixel 31, an odd 32-bit framebuffer offset.
+	{
+		SetMode (640, 480);
+		g_nCharHeight = 19;
+		constexpr unsigned nCells = 80u * 28u;
+		constexpr u32 nBlue = 0x000000AAu;
+		std::vector<u8> Chars (nCells, ' ');
+		std::vector<u32> Colors (nCells, nBlue);
+		BareVideoPresentGrid (Chars.data (), Colors.data (), Colors.data (), 80u, 28u);
+		bool bComplete = true;
+		for (unsigned y = 0; y < 480u; y++)
+		{
+			for (unsigned x = 0; x < 640u; x++)
+			{
+				const u32 nExpected = x >= 31u && x < 608u ? nBlue : 0u;
+				bComplete &= g_pPixels[y * 640u + x] == nExpected;
+			}
+		}
+		Check (bComplete, "Setup fills the centered 640x480 grid and clears both margins");
+		g_nCharHeight = 16;
 	}
 
 	BareVideoDeinit ();

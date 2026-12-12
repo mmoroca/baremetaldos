@@ -698,8 +698,9 @@ static inline u32 MixPixel (u32 nA, u32 nB, unsigned nWeight)
 }
 
 /// \brief Mix two resampled rows vertically into pDst (restrict-qualified).
+template <typename Pixel>
 static void MixRow (const u32 * __restrict pA, const u32 * __restrict pB,
-		    u32 * __restrict pDst, unsigned nCount, unsigned nWeight)
+		    Pixel * __restrict pDst, unsigned nCount, unsigned nWeight)
 {
 	const u32 nW = static_cast<u32> (nWeight);
 	const u32 nInv = 256u - nW;
@@ -2347,14 +2348,24 @@ void BareVideoPresentGrid (const u8 *pChars, const u32 *pFg, const u32 *pBg,
 
 	static u32 s_GridSrcRow[MaxGridSrcW];
 
+	// Circle can map the framebuffer as Device memory on the Pi 3. A
+	// centered grid can start at an odd pixel, so use naturally aligned
+	// 32-bit stores instead of memcpy or vector stores to the display.
+	const auto CopyGridRow = [] (volatile u32 *pDst, const u32 *pSrc, unsigned nPixels)
+	{
+		for (unsigned nX = 0; nX < nPixels; nX++)
+		{
+			pDst[nX] = pSrc[nX];
+		}
+	};
+
 	if (nDstW == nSrcW && nDstH == nSrcH)
 	{
 		for (unsigned nY = 0; nY < nSrcH; nY++)
 		{
 			RenderGridSourceRow (pChars, pFg, pBg, nCols, nY, nCharW, nCharH,
 					     s_GridSrcRow);
-			memcpy (pFB + (nDstY + nY) * nPitch + nDstX,
-				s_GridSrcRow, nSrcW * sizeof (u32));
+			CopyGridRow (pFB + (nDstY + nY) * nPitch + nDstX, s_GridSrcRow, nSrcW);
 		}
 	}
 	else
@@ -2417,10 +2428,10 @@ void BareVideoPresentGrid (const u8 *pChars, const u32 *pFg, const u32 *pBg,
 					}
 				}
 
-				u32 *pDst = pFB + (nDstY + nY) * nPitch + nDstX;
+				volatile u32 *pDst = pFB + (nDstY + nY) * nPitch + nDstX;
 				if (nMix == 0 || nY1 == nY0)
 				{
-					memcpy (pDst, pRowA, nDstW * sizeof (u32));
+					CopyGridRow (pDst, pRowA, nDstW);
 					continue;
 				}
 
@@ -2447,7 +2458,7 @@ void BareVideoPresentGrid (const u8 *pChars, const u32 *pFg, const u32 *pBg,
 							     nCharW, nCharH, s_GridSrcRow);
 					nCachedY = nSrcY;
 				}
-				u32 *pDst = pFB + (nDstY + nY) * nPitch + nDstX;
+				volatile u32 *pDst = pFB + (nDstY + nY) * nPitch + nDstX;
 				for (unsigned nX = 0; nX < nDstW; nX++)
 				{
 					pDst[nX] = s_GridSrcRow[nX * nSrcW / nDstW];
