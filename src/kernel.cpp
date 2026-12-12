@@ -28,6 +28,7 @@
 // (at your option) any later version.
 //
 #include "kernel.h"
+#include "platform/bare_ne2000.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -263,6 +264,7 @@ const char *CKernel::PickContent (void) const
 
 const char *CKernel::NetPanelText (void) const
 {
+	if (BareNe2000Active ()) return BareNe2000Status ();
 	if (m_pNet == nullptr)
 	{
 		return BareNetPanel (FALSE, FALSE, FALSE, nullptr);
@@ -333,6 +335,12 @@ boolean CKernel::Initialize (void)
 	if (Config.bNetOff)
 	{
 		Report ("%s", BareNetDescribe (&Config, BARE_NET_OFF, nullptr));
+	}
+	else if (BareNe2000Requested ())
+	{
+		Report ("NE2000: %s", BareNe2000NetworkInit ()
+			? BareNe2000Status ()
+			: "network device unavailable");
 	}
 	else
 	{
@@ -1772,7 +1780,7 @@ CStdlibApp::TShutdownMode CKernel::Run (void)
 		// drains up to 3 full packets per frame and costs ~0.2 ms when
 		// idle (wpa_supplicant and netphy sleep; wifireader checks one
 		// MMIO register and yields).
-		if (m_pNet != nullptr)
+		if (m_pNet != nullptr || BareNe2000Active ())
 		{
 			const u64 nYieldStart = BareMicros ();
 			BareThreadYieldOthers (64, 2000);

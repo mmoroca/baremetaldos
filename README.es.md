@@ -780,6 +780,38 @@ SF2 31559 KB: 3.2 MB/s, 9863 ms SD, 501 ms tsf (plain)
   GS/XG a bancos más allá de eso.
 - **Salida a un módulo MIDI externo**: no hay puerto MIDI serie ni USB MIDI.
 
+## NE2000 y TCP/IP para DOS
+
+La NE2000 emulada usa el puerto `300h`, IRQ `3` y la dirección MAC de la
+interfaz de red seleccionada. Actívala en `/dosbox/dosbox.conf` y reinicia:
+
+```ini
+[ne2000]
+ne2000=true
+```
+
+Mantén la red activada en `boot.conf`. Conecta Ethernet o configura la
+Wi-Fi integrada en la pestaña Network de Setup. Si existe
+`/wpa_supplicant.conf`, se usa Wi-Fi. Circle gestiona la autenticación WPA
+y mTCP configura la IP de DOS. Espera a `NE2000 Wi-Fi ready` antes de DHCP.
+Usa `serial2=disabled` en la sección `[serial]` para reservar IRQ 3.
+DOS controla la configuración IP en este modo. Los ajustes
+DHCP/IP estática de Circle e IPX sobre UDP se usan con NE2000 desactivada.
+
+El driver Crynwr se carga con `NE2000.COM 0x60 3 0x300`. Configura
+`MTCPCFG=C:\MTCP\MTCP.CFG`, con `packetint 0x60` y `hostname bmdos`
+en líneas separadas, y ejecuta DHCP de mTCP. Después puedes usar PING y FTP.
+La imagen de prueba incluye los programas y `NETSTART` para cargar el driver
+y obtener una dirección DHCP.
+
+`make check-ne2000` comprueba la PROM, DMA, el anillo de recepción, el estado
+de transmisión, las interrupciones y el aislamiento de WPA y DHCP de Circle.
+
+Si se pierden paquetes, compara `PING <gateway>` con `PING <PC-local>` y consulta
+`PKTTOOL STATS 0x60` antes y después. Prueba un PC que acepte ICMP, porque el
+gateway puede bloquear ping. Para repetir DHCP, ejecuta `DHCP` sin volver a
+cargar el driver.
+
 ## Red e IPX
 
 BM-DOS incluye la pila TCP/IP de Circle (Ethernet y Wi-Fi integrada) y el túnel
