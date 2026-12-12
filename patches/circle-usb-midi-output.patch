@@ -1,0 +1,92 @@
+--- a/lib/usb/usbmidihost.cpp
++++ b/lib/usb/usbmidihost.cpp
+@@ -102,17 +102,13 @@
+ 			    && (   pDeviceDesc->idProduct == 0x012A
+ 			        || pDeviceDesc->idProduct == 0x028C);
+ 
+-	// Our strategy for now is simple: we'll take the first MIDI streaming
+-	// bulk-in endpoint on this interface we can find.  To distinguish
+-	// between the MIDI streaming bulk-in endpoints we want (which carry
+-	// actual MIDI data streams) and 'transfer bulk data' endpoints (which
+-	// are used to implement features like Downloadable Samples that we
+-	// don't care about), we'll look for an immediately-accompanying
+-	// class-specific endpoint descriptor.
++	// BM-DOS sends MIDI only. Use the bulk OUT endpoint with an adjacent
++	// class-specific MIDI descriptor (except on the Roland devices above).
+ 	TUSBAudioEndpointDescriptor *pEndpointDesc;
+ 	while ((pEndpointDesc = (TUSBAudioEndpointDescriptor *) GetDescriptor (DESCRIPTOR_ENDPOINT)) != 0)
+ 	{
+-		if ((pEndpointDesc->bmAttributes & 0x3E) != 0x02)	// Bulk or Interrupt EP
++		if (   (pEndpointDesc->bmAttributes & 0x3E) != 0x02
++		    || (pEndpointDesc->bEndpointAddress & 0x80) != 0)
+ 		{
+ 			continue;
+ 		}
+@@ -128,45 +124,18 @@
+ 			}
+ 		}
+ 
+-		if ((pEndpointDesc->bEndpointAddress & 0x80) == 0x80)	// Input EP
+-		{
+-			if (m_pEndpointIn != 0)
+-			{
+-				ConfigurationError (FromMIDI);
+-
+-				return FALSE;
+-			}
+-
+-			m_pEndpointIn = new CUSBEndpoint (GetDevice (), (TUSBEndpointDescriptor *) pEndpointDesc);
+-			assert (m_pEndpointIn != 0);
+-
+-			m_usBufferSize  = pEndpointDesc->wMaxPacketSize;
+-			m_usBufferSize -=   pEndpointDesc->wMaxPacketSize
+-					  % CUSBMIDIDevice::EventPacketSize;
+-
+-			for (unsigned i = 0; i < RXBufferCount; i++)
+-			{
+-				assert (m_pPacketBuffer[i] == 0);
+-				m_pPacketBuffer[i] = new u8[m_usBufferSize];
+-				assert (m_pPacketBuffer[i] != 0);
+-			}
+-		}
+-		else							// Output EP
+-		{
+-			if (m_pEndpointOut != 0)
+-			{
+-				ConfigurationError (FromMIDI);
+-
+-				return FALSE;
+-			}
+-
+-			m_pEndpointOut = new CUSBEndpoint (GetDevice (), (TUSBEndpointDescriptor *) pEndpointDesc);
+-			assert (m_pEndpointOut != 0);
+-		}
+-
+-	}
+-
+-	if (m_pEndpointIn == 0)
++		if (m_pEndpointOut != 0)
++		{
++			ConfigurationError (FromMIDI);
++
++			return FALSE;
++		}
++
++		m_pEndpointOut = new CUSBEndpoint (GetDevice (), (TUSBEndpointDescriptor *) pEndpointDesc);
++		assert (m_pEndpointOut != 0);
++	}
++
++	if (m_pEndpointOut == 0)
+ 	{
+ 		ConfigurationError (FromMIDI);
+ 
+@@ -186,7 +155,8 @@
+ 	assert (m_pInterface != 0);
+ 	m_pInterface->RegisterSendEventsHandler (SendEventsHandler, this);
+ 
+-	return StartRequest ();
++	// Do not queue MIDI IN requests on the USB host controller.
++	return TRUE;
+ }
+ 
+ boolean CUSBMIDIHostDevice::SendEventsHandler (const u8 *pData, unsigned nLength, void *pParam)

@@ -517,8 +517,10 @@ static std::vector<TMenuItem> BuildTabItems (const TSetupState &S)
 			 C.TandySound,
 			 "Tandy 3-voice sound chip (auto enables it only with machine=tandy).");
 		{
-			const std::string SfVal = C.SoundFont.empty () ? "Disabled" : C.SoundFont;
-			std::string SfHelp = "General MIDI SoundFont (.sf2) from /dosbox/system/soundfonts/.\n";
+			const std::string SfVal = C.SoundFont.empty () ? "Disabled"
+				: C.SoundFont == "usb" ? "USB MIDI" : C.SoundFont;
+			std::string SfHelp = "Connect a USB MIDI synth or adapter before boot, or choose"
+				" a SoundFont (.sf2) from /dosbox/system/soundfonts/.\n";
 			if (S.SoundFonts.empty ())
 			{
 				SfHelp += "\nNo .sf2 files found on SD card.";
@@ -526,10 +528,9 @@ static std::vector<TMenuItem> BuildTabItems (const TSetupState &S)
 			else
 			{
 				SfHelp += "\nFound " + FormatUnsigned (static_cast<unsigned> (S.SoundFonts.size ()))
-					  + " SoundFont file(s). Sets mpu401=intelligent automatically.";
+					  + " SoundFont file(s).";
 			}
-			AddItem (ITEM_ENUM, ID_SOUNDFONT, "MIDI SoundFont", SfVal, SfHelp,
-				 !S.SoundFonts.empty () || !C.SoundFont.empty ());
+			AddItem (ITEM_ENUM, ID_SOUNDFONT, "MIDI Output", SfVal, SfHelp);
 		}
 		break;
 
@@ -1345,6 +1346,7 @@ static void StepItem (TSetupState &S, const TMenuItem &It, int nDir)
 	{
 		std::vector<std::string> List;
 		List.push_back ("");
+		List.push_back ("usb");
 		for (const std::string &F : S.SoundFonts)
 		{
 			List.push_back (F);
@@ -1628,12 +1630,14 @@ static void ActivateItem (const TCanvas &Base, TKeyRepeat &Rep,
 		break;
 	case ID_SOUNDFONT:
 		Opts.push_back ("Disabled");
+		Opts.push_back ("USB MIDI");
+		nCur = C.SoundFont == "usb" ? 1u : 0u;
 		for (unsigned i = 0; i < S.SoundFonts.size (); i++)
 		{
 			Opts.push_back (S.SoundFonts[i]);
 			if (EqualsIgnoreCase (S.SoundFonts[i], C.SoundFont))
 			{
-				nCur = i + 1u;
+				nCur = i + 2u;
 			}
 		}
 		break;
@@ -1673,7 +1677,9 @@ static void ActivateItem (const TCanvas &Base, TKeyRepeat &Rep,
 	case ID_JOYSTICK:    C.Joystick = JOYSTICKS[uPick]; break;
 	case ID_SBTYPE:      C.SbType = SB_TYPES[uPick]; break;
 	case ID_TANDY_SOUND: C.TandySound = TANDY_SOUNDS[uPick]; break;
-	case ID_SOUNDFONT:   C.SoundFont = (uPick == 0) ? "" : S.SoundFonts[uPick - 1u]; break;
+	case ID_SOUNDFONT:
+		C.SoundFont = uPick == 0 ? "" : uPick == 1 ? "usb" : S.SoundFonts[uPick - 2u];
+		break;
 	case ID_NET_MODE:    C.nNetMode = uPick; break;
 	default: break;
 	}
