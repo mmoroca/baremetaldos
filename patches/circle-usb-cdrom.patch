@@ -1,0 +1,365 @@
+diff --git a/include/circle/usb/usbmassdevice.h b/include/circle/usb/usbmassdevice.h
+index b9fb6f75..789829ef 100644
+--- a/include/circle/usb/usbmassdevice.h
++++ b/include/circle/usb/usbmassdevice.h
+@@ -48,6 +48,12 @@ public:
+ 	u64 GetSize (void) const;		// in bytes
+ 	unsigned GetCapacity (void) const;	// in blocks
+ 
++	// Optical media uses 2048-byte cooked sectors. A zero capacity means
++	// that a supported disc is currently unavailable.
++	unsigned GetOpticalBlockCount (void);
++	unsigned GetOpticalMediaGeneration (void) const { return m_nOpticalMediaGeneration; }
++	boolean ReadOpticalBlocks (void *pBuffer, u32 nLBA, unsigned nBlocks);
++
+ private:
+ 	int TryRead (void *pBuffer, size_t nCount);
+ 	int TryWrite (const void *pBuffer, size_t nCount);
+@@ -55,6 +61,9 @@ private:
+ 	int Command (void *pCmdBlk, size_t nCmdBlkLen, void *pBuffer, size_t nBufLen, boolean bIn);
+ 
+ 	int Reset (void);
++	int OpticalTransfer (CUSBEndpoint *pEndpoint, void *pBuffer, unsigned nLength);
++	boolean ClearOpticalHalt (CUSBEndpoint *pEndpoint, boolean bIn);
++	boolean OpticalSense (u8 &nKey, u8 &nASC);
+ 
+ private:
+ 	CUSBEndpoint *m_pEndpointIn;
+@@ -67,7 +76,11 @@ private:
+ 	CPartitionManager *m_pPartitionManager;
+ 
+ 	static CNumberPool s_DeviceNumberPool;
++	static CNumberPool s_OpticalNumberPool;
+ 	unsigned m_nDeviceNumber;
++	boolean m_bOpticalDevice;
++	boolean m_bOpticalMediaChanged;
++	unsigned m_nOpticalMediaGeneration;
+ };
+ 
+ #endif
+diff --git a/lib/usb/usbdevicefactory.cpp b/lib/usb/usbdevicefactory.cpp
+index d2dba725..97806ec1 100644
+--- a/lib/usb/usbdevicefactory.cpp
++++ b/lib/usb/usbdevicefactory.cpp
+@@ -79,7 +79,9 @@ CUSBFunction *CUSBDeviceFactory::GetDevice (CUSBFunction *pParent, CString *pNam
+ 		pResult = new CUSBStandardHub (pParent);
+ 	}
+ #ifndef EXCLUDE_USB_STORAGE
+-	else if (pName->Compare ("int8-6-50") == 0)
++	else if (   pName->Compare ("int8-6-50") == 0
++		 || pName->Compare ("int8-2-50") == 0
++		 || pName->Compare ("int8-5-50") == 0)
+ 	{
+ 		pResult = new CUSBBulkOnlyMassStorageDevice (pParent);
+ 	}
+diff --git a/lib/usb/usbmassdevice.cpp b/lib/usb/usbmassdevice.cpp
+index cce11774..0bac8578 100644
+--- a/lib/usb/usbmassdevice.cpp
++++ b/lib/usb/usbmassdevice.cpp
+@@ -19,6 +19,7 @@
+ //
+ #include <circle/usb/usbmassdevice.h>
+ #include <circle/usb/usbhostcontroller.h>
++#include <circle/usb/usbrequest.h>
+ #include <circle/devicenameservice.h>
+ #include <circle/logger.h>
+ #include <circle/timer.h>
+@@ -197,6 +198,11 @@ PACKED;
+ 
+ CNumberPool CUSBBulkOnlyMassStorageDevice::s_DeviceNumberPool (1);
+ 
++CNumberPool CUSBBulkOnlyMassStorageDevice::s_OpticalNumberPool (1);
++
++static constexpr unsigned OpticalSectorSize = 2048;
++static constexpr unsigned OpticalDeviceType = 5;	// MMC CD/DVD device
++
+ static const char FromUmsd[] = "umsd";
+ 
+ CUSBBulkOnlyMassStorageDevice::CUSBBulkOnlyMassStorageDevice (CUSBFunction *pFunction)
+@@ -207,7 +213,10 @@ CUSBBulkOnlyMassStorageDevice::CUSBBulkOnlyMassStorageDevice (CUSBFunction *pFun
+ 	m_nBlockCount (0),
+ 	m_ullOffset (0),
+ 	m_pPartitionManager (0),
+-	m_nDeviceNumber (0)
++	m_nDeviceNumber (0),
++	m_bOpticalDevice (FALSE),
++	m_bOpticalMediaChanged (FALSE),
++	m_nOpticalMediaGeneration (0)
+ {
+ }
+ 
+@@ -215,9 +224,16 @@ CUSBBulkOnlyMassStorageDevice::~CUSBBulkOnlyMassStorageDevice (void)
+ {
+ 	if (m_nDeviceNumber != 0)
+ 	{
+-		CDeviceNameService::Get ()->RemoveDevice ("umsd", m_nDeviceNumber, TRUE);
+-
+-		s_DeviceNumberPool.FreeNumber (m_nDeviceNumber);
++		if (m_pPartitionManager != 0)
++		{
++			CDeviceNameService::Get ()->RemoveDevice ("umsd", m_nDeviceNumber, TRUE);
++			s_DeviceNumberPool.FreeNumber (m_nDeviceNumber);
++		}
++		else
++		{
++			CDeviceNameService::Get ()->RemoveDevice ("usbcd", m_nDeviceNumber, TRUE);
++			s_OpticalNumberPool.FreeNumber (m_nDeviceNumber);
++		}
+ 
+ 		m_nDeviceNumber = 0;
+ 	}
+@@ -304,6 +320,22 @@ boolean CUSBBulkOnlyMassStorageDevice::Configure (void)
+ 		return FALSE;
+ 	}
+ 
++	if (SCSIInquiryResponse.PeripheralDeviceType == OpticalDeviceType)
++	{
++		m_bOpticalDevice = TRUE;
++		// Register the drive even when the tray is empty. DOS queries the
++		// media when mounting, without a partition scan or boot-time wait.
++		const unsigned nDeviceNumber = s_OpticalNumberPool.AllocateNumber (FALSE);
++		if (nDeviceNumber == CNumberPool::Invalid)
++		{
++			return FALSE;
++		}
++
++		m_nDeviceNumber = nDeviceNumber;
++		CDeviceNameService::Get ()->AddDevice ("usbcd", m_nDeviceNumber, this, TRUE);
++		return TRUE;
++	}
++
+ 	if (SCSIInquiryResponse.PeripheralDeviceType != SCSI_PDT_DIRECT_ACCESS_BLOCK)
+ 	{
+ 		CLogger::Get ()->Write (FromUmsd, LogError, "Unsupported device type: 0x%02X", (unsigned) SCSIInquiryResponse.PeripheralDeviceType);
+@@ -422,8 +454,110 @@ boolean CUSBBulkOnlyMassStorageDevice::Configure (void)
+ 	return TRUE;
+ }
+ 
++// A failed SCSI command has a valid CSW and must be followed by REQUEST SENSE,
++// rather than resetting the USB transport. In particular, disc swaps raise UA.
++boolean CUSBBulkOnlyMassStorageDevice::OpticalSense (u8 &nKey, u8 &nASC)
++{
++	TSCSIRequestSense Sense {};
++	Sense.OperationCode = SCSI_REQUEST_SENSE;
++	TSCSIRequestSenseResponse7x Result {};
++	Sense.AllocationLength = sizeof Result;
++	if (Command (&Sense, sizeof Sense, &Result, sizeof Result, TRUE) < 14)
++		return FALSE;
++	nKey = Result.SenseKey;
++	nASC = Result.AdditionalSenseCode;
++	if (nKey == 2) m_nBlockCount = 0;
++	if (nKey == 6 || nKey == 2)
++	{
++		if (!m_bOpticalMediaChanged) ++m_nOpticalMediaGeneration;
++		m_bOpticalMediaChanged = TRUE;
++	}
++	return TRUE;
++}
++
++unsigned CUSBBulkOnlyMassStorageDevice::GetOpticalBlockCount (void)
++{
++	if (!m_bOpticalDevice) return 0;
++	TSCSITestUnitReady Ready {};
++	Ready.OperationCode = SCSI_OP_TEST_UNIT_READY;
++	// Bound readiness polling. A loading drive can be mounted again later.
++	for (unsigned nAttempt = 0; ; ++nAttempt)
++	{
++		const int nResult = Command (&Ready, sizeof Ready, 0, 0, FALSE);
++		if (nResult >= 0) break;
++		u8 nKey = 0, nASC = 0;
++		if (nResult != -2 || !OpticalSense (nKey, nASC) || nAttempt >= 2
++		    || (nKey != 6 && !(nKey == 2 && nASC == 4))) return 0;
++		CTimer::Get ()->MsDelay (100);
++	}
++
++	TSCSIReadCapacity10 Capacity {};
++	Capacity.OperationCode = SCSI_OP_READ_CAPACITY10;
++	TSCSIReadCapacityResponse Result {};
++	const int nResult = Command (&Capacity, sizeof Capacity, &Result, sizeof Result, TRUE);
++	if (nResult != (int) sizeof Result)
++	{
++		u8 nKey = 0, nASC = 0;
++		if (nResult == -2) OpticalSense (nKey, nASC);
++		return 0;
++	}
++	const u32 nLast = le2be32 (Result.ReturnedLogicalBlockAddress);
++	if (le2be32 (Result.BlockLengthInBytes) != OpticalSectorSize || nLast == (u32) -1)
++		return 0;
++	if (m_nBlockCount != nLast + 1) ++m_nOpticalMediaGeneration;
++	m_nBlockCount = nLast + 1;
++	m_bOpticalMediaChanged = FALSE;
++	return nLast + 1;
++}
++
++boolean CUSBBulkOnlyMassStorageDevice::ReadOpticalBlocks (void *pBuffer, u32 nLBA, unsigned nBlocks)
++{
++	if (!m_bOpticalDevice || m_bOpticalMediaChanged
++	    || pBuffer == 0 || nBlocks == 0 || nBlocks > 16) return FALSE;
++	TSCSIRead10 Read {};
++	Read.OperationCode = SCSI_OP_READ;
++	Read.LogicalBlockAddress = le2be32 (nLBA);
++	Read.TransferLength = le2be16 ((u16) nBlocks);
++	const size_t nBytes = nBlocks * OpticalSectorSize;
++	const int nResult = Command (&Read, sizeof Read, pBuffer, nBytes, TRUE);
++	if (nResult != (int) nBytes)
++	{
++		u8 nKey = 0, nASC = 0;
++		if (nResult == -2) OpticalSense (nKey, nASC);
++		// Do not read a replacement disc through the old ISO filesystem cache.
++		// A successful remount rechecks capacity and clears this latch.
++		if (!m_bOpticalMediaChanged) ++m_nOpticalMediaGeneration;
++		m_bOpticalMediaChanged = TRUE;
++		return FALSE;
++	}
++	return TRUE;
++}
++
++// Distinguish a bulk STALL from other errors so only a real halt is cleared.
++// Circle's Pi 3 controller supports timeout arguments only for interrupt
++// endpoints. Keep its normal bulk-transfer path for optical commands.
++int CUSBBulkOnlyMassStorageDevice::OpticalTransfer (CUSBEndpoint *pEndpoint,
++						 void *pBuffer, unsigned nLength)
++{
++	CUSBRequest URB (pEndpoint, pBuffer, nLength);
++	if (!GetHost ()->SubmitBlockingRequest (&URB))
++		return URB.GetUSBError () == USBErrorStall ? -2 : -1;
++	return URB.GetResultLength ();
++}
++
++boolean CUSBBulkOnlyMassStorageDevice::ClearOpticalHalt (CUSBEndpoint *pEndpoint, boolean bIn)
++{
++	if (GetHost ()->ControlMessage (GetEndpoint0 (), REQUEST_TO_ENDPOINT | REQUEST_OUT,
++		CLEAR_FEATURE, ENDPOINT_HALT, pEndpoint->GetNumber () | (bIn ? 0x80 : 0),
++		0, 0) < 0) return FALSE;
++	pEndpoint->ResetPID ();
++	return TRUE;
++}
++
+ int CUSBBulkOnlyMassStorageDevice::Read (void *pBuffer, size_t nCount)
+ {
++	if (m_pPartitionManager == 0) return -1;
++
+ 	unsigned nTries = MAX_TRIES;
+ 
+ 	int nResult;
+@@ -449,6 +583,8 @@ int CUSBBulkOnlyMassStorageDevice::Read (void *pBuffer, size_t nCount)
+ 
+ int CUSBBulkOnlyMassStorageDevice::Write (const void *pBuffer, size_t nCount)
+ {
++	if (m_pPartitionManager == 0) return -1;
++
+ 	unsigned nTries = MAX_TRIES;
+ 
+ 	int nResult;
+@@ -582,7 +718,10 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
+ 	pCBW->dCBWDataTransferLength = nBufLen;
+ 	pCBW->bmCBWFlags	     = bIn ? CBWFLAGS_DATA_IN : 0;
+ 	pCBW->bCBWLUN		     = CBWLUN;
+-	pCBW->bCBWCBLength	     = (u8) nCmdBlkLen;
++	const u8 nSubclass = GetInterfaceDescriptor ()->bInterfaceSubClass;
++	// ATAPI packet subclasses require 12-byte commands, zero-padded.
++	pCBW->bCBWCBLength	     = (nSubclass == 2 || nSubclass == 5) && nCmdBlkLen < 12
++	                               ? 12 : (u8) nCmdBlkLen;
+ 
+ 	memcpy (pCBW->CBWCB, pCmdBlk, nCmdBlkLen);
+ 
+@@ -614,22 +753,27 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
+ 			}
+ 		}
+ 
+-		nResult = pHost->Transfer (bIn ? m_pEndpointIn : m_pEndpointOut,
+-					   pDMABuffer != 0 ? pDMABuffer : pBuffer, nBufLen);
++		CUSBEndpoint *pEndpoint = bIn ? m_pEndpointIn : m_pEndpointOut;
++		void *pData = pDMABuffer != 0 ? pDMABuffer : pBuffer;
++		nResult = m_bOpticalDevice ? OpticalTransfer (pEndpoint, pData, nBufLen)
++			: pHost->Transfer (pEndpoint, pData, nBufLen);
+ 		if (nResult < 0)
+ 		{
+-			CLogger::Get ()->Write (FromUmsd, LogError, "Data transfer failed");
+-
+-			delete [] pDMABuffer;
+-
+-			return -1;
++			if (!m_bOpticalDevice || nResult != -2 || !ClearOpticalHalt (pEndpoint, bIn))
++			{
++				delete [] pDMABuffer;
++				return -1;
++			}
++			// BOT: after a data STALL clear the halt, then consume the CSW.
++			// Otherwise the next command reads a stale status as its payload.
++			nResult = 0;
+ 		}
+ 
+ 		if (pDMABuffer != 0)
+ 		{
+ 			if (bIn)
+ 			{
+-				memcpy (pBuffer, pDMABuffer, nBufLen);
++				memcpy (pBuffer, pDMABuffer, nResult);
+ 			}
+ 
+ 			delete [] pDMABuffer;
+@@ -639,28 +783,38 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
+ 	DMA_BUFFER (u8, CSWBuffer, sizeof (TCSW));
+ 	TCSW *pCSW = (TCSW *) CSWBuffer;
+ 
+-	if (pHost->Transfer (m_pEndpointIn, pCSW, sizeof *pCSW) != (int) sizeof *pCSW)
++	if (m_bOpticalDevice)
+ 	{
+-		CLogger::Get ()->Write (FromUmsd, LogError, "CSW transfer failed");
+-
+-		if (pHost->ControlMessage (GetEndpoint0 (),
+-					   REQUEST_TO_ENDPOINT | REQUEST_OUT, CLEAR_FEATURE,
+-					   ENDPOINT_HALT, m_pEndpointIn->GetNumber () | 0x80,
+-					   0, 0) < 0)
++		int nStatus = OpticalTransfer (m_pEndpointIn, pCSW, sizeof *pCSW);
++		if (nStatus == -2 && ClearOpticalHalt (m_pEndpointIn, TRUE))
++			nStatus = OpticalTransfer (m_pEndpointIn, pCSW, sizeof *pCSW);
++		if (nStatus != (int) sizeof *pCSW) return -1;
++	}
++	else
++	{
++		if (pHost->Transfer (m_pEndpointIn, pCSW, sizeof *pCSW) != (int) sizeof *pCSW)
+ 		{
+-			CLogger::Get ()->Write (FromUmsd, LogDebug,
+-						"Cannot clear halt on endpoint IN");
++			CLogger::Get ()->Write (FromUmsd, LogError, "CSW transfer failed");
+ 
+-			return -1;
+-		}
++			if (pHost->ControlMessage (GetEndpoint0 (),
++						   REQUEST_TO_ENDPOINT | REQUEST_OUT, CLEAR_FEATURE,
++						   ENDPOINT_HALT, m_pEndpointIn->GetNumber () | 0x80,
++						   0, 0) < 0)
++			{
++				CLogger::Get ()->Write (FromUmsd, LogDebug,
++							"Cannot clear halt on endpoint IN");
+ 
+-		m_pEndpointIn->ResetPID ();
++				return -1;
++			}
+ 
+-		if (pHost->Transfer (m_pEndpointIn, pCSW, sizeof *pCSW) != (int) sizeof *pCSW)
+-		{
+-			CLogger::Get ()->Write (FromUmsd, LogError, "CSW transfer failed twice");
++			m_pEndpointIn->ResetPID ();
+ 
+-			return -1;
++			if (pHost->Transfer (m_pEndpointIn, pCSW, sizeof *pCSW) != (int) sizeof *pCSW)
++			{
++				CLogger::Get ()->Write (FromUmsd, LogError, "CSW transfer failed twice");
++
++				return -1;
++			}
+ 		}
+ 	}
+ 
+@@ -678,6 +832,8 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
+ 		return -1;
+ 	}
+ 
++	if (m_bOpticalDevice && pCSW->bCSWStatus == CSWSTATUS_FAILED) return -2;
++
+ 	if (pCSW->bCSWStatus != CSWSTATUS_PASSED)
+ 	{
+ 		return -1;
