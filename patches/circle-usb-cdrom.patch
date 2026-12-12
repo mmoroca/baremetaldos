@@ -1,0 +1,196 @@
+diff --git a/include/circle/usb/usbmassdevice.h b/include/circle/usb/usbmassdevice.h
+index b9fb6f75..aa30cef6 100644
+--- a/include/circle/usb/usbmassdevice.h
++++ b/include/circle/usb/usbmassdevice.h
+@@ -48,6 +48,11 @@ public:
+ 	u64 GetSize (void) const;		// in bytes
+ 	unsigned GetCapacity (void) const;	// in blocks
+ 
++	// Optical media uses 2048-byte cooked sectors. A zero capacity means
++	// that a supported disc is currently unavailable.
++	unsigned GetOpticalBlockCount (void);
++	boolean ReadOpticalBlocks (void *pBuffer, u32 nLBA, unsigned nBlocks);
++
+ private:
+ 	int TryRead (void *pBuffer, size_t nCount);
+ 	int TryWrite (const void *pBuffer, size_t nCount);
+@@ -67,6 +72,7 @@ private:
+ 	CPartitionManager *m_pPartitionManager;
+ 
+ 	static CNumberPool s_DeviceNumberPool;
++	static CNumberPool s_OpticalNumberPool;
+ 	unsigned m_nDeviceNumber;
+ };
+ 
+diff --git a/lib/usb/usbdevicefactory.cpp b/lib/usb/usbdevicefactory.cpp
+index d2dba725..97806ec1 100644
+--- a/lib/usb/usbdevicefactory.cpp
++++ b/lib/usb/usbdevicefactory.cpp
+@@ -79,7 +79,9 @@ CUSBFunction *CUSBDeviceFactory::GetDevice (CUSBFunction *pParent, CString *pNam
+ 		pResult = new CUSBStandardHub (pParent);
+ 	}
+ #ifndef EXCLUDE_USB_STORAGE
+-	else if (pName->Compare ("int8-6-50") == 0)
++	else if (   pName->Compare ("int8-6-50") == 0
++		 || pName->Compare ("int8-2-50") == 0
++		 || pName->Compare ("int8-5-50") == 0)
+ 	{
+ 		pResult = new CUSBBulkOnlyMassStorageDevice (pParent);
+ 	}
+diff --git a/lib/usb/usbmassdevice.cpp b/lib/usb/usbmassdevice.cpp
+index cce11774..68d981e5 100644
+--- a/lib/usb/usbmassdevice.cpp
++++ b/lib/usb/usbmassdevice.cpp
+@@ -197,6 +197,11 @@ PACKED;
+ 
+ CNumberPool CUSBBulkOnlyMassStorageDevice::s_DeviceNumberPool (1);
+ 
++CNumberPool CUSBBulkOnlyMassStorageDevice::s_OpticalNumberPool (1);
++
++static constexpr unsigned OpticalSectorSize = 2048;
++static constexpr unsigned OpticalDeviceType = 5;	// MMC CD/DVD device
++
+ static const char FromUmsd[] = "umsd";
+ 
+ CUSBBulkOnlyMassStorageDevice::CUSBBulkOnlyMassStorageDevice (CUSBFunction *pFunction)
+@@ -215,9 +220,16 @@ CUSBBulkOnlyMassStorageDevice::~CUSBBulkOnlyMassStorageDevice (void)
+ {
+ 	if (m_nDeviceNumber != 0)
+ 	{
+-		CDeviceNameService::Get ()->RemoveDevice ("umsd", m_nDeviceNumber, TRUE);
+-
+-		s_DeviceNumberPool.FreeNumber (m_nDeviceNumber);
++		if (m_pPartitionManager != 0)
++		{
++			CDeviceNameService::Get ()->RemoveDevice ("umsd", m_nDeviceNumber, TRUE);
++			s_DeviceNumberPool.FreeNumber (m_nDeviceNumber);
++		}
++		else
++		{
++			CDeviceNameService::Get ()->RemoveDevice ("usbcd", m_nDeviceNumber, TRUE);
++			s_OpticalNumberPool.FreeNumber (m_nDeviceNumber);
++		}
+ 
+ 		m_nDeviceNumber = 0;
+ 	}
+@@ -304,6 +316,21 @@ boolean CUSBBulkOnlyMassStorageDevice::Configure (void)
+ 		return FALSE;
+ 	}
+ 
++	if (SCSIInquiryResponse.PeripheralDeviceType == OpticalDeviceType)
++	{
++		// Register the drive even when the tray is empty. DOS queries the
++		// media when mounting, without a partition scan or boot-time wait.
++		const unsigned nDeviceNumber = s_OpticalNumberPool.AllocateNumber (FALSE);
++		if (nDeviceNumber == CNumberPool::Invalid)
++		{
++			return FALSE;
++		}
++
++		m_nDeviceNumber = nDeviceNumber;
++		CDeviceNameService::Get ()->AddDevice ("usbcd", m_nDeviceNumber, this, TRUE);
++		return TRUE;
++	}
++
+ 	if (SCSIInquiryResponse.PeripheralDeviceType != SCSI_PDT_DIRECT_ACCESS_BLOCK)
+ 	{
+ 		CLogger::Get ()->Write (FromUmsd, LogError, "Unsupported device type: 0x%02X", (unsigned) SCSIInquiryResponse.PeripheralDeviceType);
+@@ -422,8 +449,77 @@ boolean CUSBBulkOnlyMassStorageDevice::Configure (void)
+ 	return TRUE;
+ }
+ 
++unsigned CUSBBulkOnlyMassStorageDevice::GetOpticalBlockCount (void)
++{
++	if (m_nDeviceNumber == 0 || m_pPartitionManager != 0)
++	{
++		return 0;
++	}
++
++	TSCSITestUnitReady Ready {};
++	Ready.OperationCode = SCSI_OP_TEST_UNIT_READY;
++	for (unsigned nAttempt = 0; Command (&Ready, sizeof Ready, 0, 0, FALSE) < 0; nAttempt++)
++	{
++		TSCSIRequestSense Sense {};
++		Sense.OperationCode = SCSI_REQUEST_SENSE;
++		TSCSIRequestSenseResponse7x Result {};
++		Sense.AllocationLength = sizeof Result;
++		if (Command (&Sense, sizeof Sense, &Result, sizeof Result, TRUE) < 0)
++		{
++			Reset ();
++			return 0;
++		}
++
++		// Retry unit attention (for example after disc insertion) or a
++		// drive that is spinning up. An empty tray returns immediately.
++		if (   nAttempt >= 99
++		    || (Result.SenseKey != 6
++		        && !(Result.SenseKey == 2 && Result.AdditionalSenseCode == 4)))
++		{
++			return 0;
++		}
++		CTimer::Get ()->MsDelay (100);
++	}
++
++	TSCSIReadCapacity10 Capacity {};
++	Capacity.OperationCode = SCSI_OP_READ_CAPACITY10;
++	TSCSIReadCapacityResponse Result {};
++	if (Command (&Capacity, sizeof Capacity, &Result, sizeof Result, TRUE) != (int) sizeof Result)
++	{
++		Reset ();
++		return 0;
++	}
++
++	const u32 nLast = le2be32 (Result.ReturnedLogicalBlockAddress);
++	return le2be32 (Result.BlockLengthInBytes) == OpticalSectorSize && nLast != (u32) -1
++	       ? nLast + 1 : 0;
++}
++
++boolean CUSBBulkOnlyMassStorageDevice::ReadOpticalBlocks (void *pBuffer, u32 nLBA, unsigned nBlocks)
++{
++	if (   m_nDeviceNumber == 0 || m_pPartitionManager != 0
++	    || pBuffer == 0 || nBlocks == 0 || nBlocks > 16)
++	{
++		return FALSE;
++	}
++
++	TSCSIRead10 Read {};
++	Read.OperationCode = SCSI_OP_READ;
++	Read.LogicalBlockAddress = le2be32 (nLBA);
++	Read.TransferLength = le2be16 ((u16) nBlocks);
++	const size_t nBytes = nBlocks * OpticalSectorSize;
++	if (Command (&Read, sizeof Read, pBuffer, nBytes, TRUE) != (int) nBytes)
++	{
++		Reset ();
++		return FALSE;
++	}
++	return TRUE;
++}
++
+ int CUSBBulkOnlyMassStorageDevice::Read (void *pBuffer, size_t nCount)
+ {
++	if (m_pPartitionManager == 0) return -1;
++
+ 	unsigned nTries = MAX_TRIES;
+ 
+ 	int nResult;
+@@ -449,6 +545,8 @@ int CUSBBulkOnlyMassStorageDevice::Read (void *pBuffer, size_t nCount)
+ 
+ int CUSBBulkOnlyMassStorageDevice::Write (const void *pBuffer, size_t nCount)
+ {
++	if (m_pPartitionManager == 0) return -1;
++
+ 	unsigned nTries = MAX_TRIES;
+ 
+ 	int nResult;
+@@ -582,7 +680,10 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
+ 	pCBW->dCBWDataTransferLength = nBufLen;
+ 	pCBW->bmCBWFlags	     = bIn ? CBWFLAGS_DATA_IN : 0;
+ 	pCBW->bCBWLUN		     = CBWLUN;
+-	pCBW->bCBWCBLength	     = (u8) nCmdBlkLen;
++	const u8 nSubclass = GetInterfaceDescriptor ()->bInterfaceSubClass;
++	// ATAPI packet subclasses require 12-byte commands, zero-padded.
++	pCBW->bCBWCBLength	     = (nSubclass == 2 || nSubclass == 5) && nCmdBlkLen < 12
++	                               ? 12 : (u8) nCmdBlkLen;
+ 
+ 	memcpy (pCBW->CBWCB, pCmdBlk, nCmdBlkLen);
+ 

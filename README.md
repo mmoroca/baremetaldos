@@ -70,7 +70,7 @@ Want to build it yourself? See [Building from scratch](#building-from-scratch).
 - [Configuration: `config.txt` and `dosbox.conf`](#configuration-configtxt-and-dosboxconf)
 - [MIDI with a SoundFont](#midi-with-a-soundfont)
 - [Networking and IPX](#networking-and-ipx)
-- [CD and floppy images (`IMGMOUNT`)](#cd-and-floppy-images-imgmount)
+- [USB CD-ROM and disc images (`IMGMOUNT`)](#usb-cd-rom-and-disc-images-imgmount)
 - [Keys](#keys)
 - [USB gamepads](#usb-gamepads)
 - [The status panel](#the-status-panel)
@@ -109,7 +109,8 @@ What works today:
 | Built-in BIOS-style Setup utility (`F2`/`DEL` at boot, `Ctrl+F1` in DOS) | works |
 | MT-32 / MT-32 ROM | not implemented (no MT-32 emulation on bare metal) |
 | CD and floppy images on the card (`IMGMOUNT`) | works |
-| Physical CD-ROM drive, dial-up modem | not implemented |
+| USB CD-ROM drive | read-only ISO 9660 data discs |
+| Dial-up modem | not implemented |
 | Voodoo / 3dfx | not implemented |
 
 The emulated machine is a 486DX2-66 (24000 cycles, 0.5 % above 23880) unless
@@ -835,11 +836,28 @@ IPXNET PING
 Once connected, launch the game's IPX network setup (for example `IPXSETUP.EXE`
 in DOOM). Verified on real hardware across Pi 3, Pi 4B and Pi 400.
 
-## CD and floppy images (`IMGMOUNT`)
+## USB CD-ROM and disc images (`IMGMOUNT`)
 
-There is no physical CD-ROM drive.  An **image** on the card is mounted by DOSBox
-itself and the game reads it as if it were a disc - ISO9660 for a CD, a raw image
-for a floppy - with DOSBox's own `IMGMOUNT`.
+Connect a USB optical drive that supports Mass Storage Bulk-Only Transport
+before booting. Insert an ISO 9660 data disc, then mount it at the DOS prompt:
+
+```dos
+IMGMOUNT D USBCD1 -t cdrom
+DIR D:\
+```
+
+`USBCD1` is the first detected optical drive. Additional drives are numbered
+`USBCD2`, and so on. Run `IMGMOUNT -u D` before ejecting or changing discs,
+then mount the next disc again. Physical drives support read-only data access.
+The data-disc backend supports a single ISO 9660 track and media smaller than
+2 GiB. Use a CUE/BIN image for CD audio tracks.
+
+For USBODE, wait until the emulator is ready and its disc image is mounted
+before booting BM-DOS. If USBODE starts later, keep it powered and connected,
+then reboot BM-DOS with Ctrl+Alt+Del before mounting the disc. USB devices
+are enumerated during boot.
+
+DOSBox also mounts disc images stored on the SD card.
 
 Paths are **host paths from the root of the card**, not DOS paths:
 

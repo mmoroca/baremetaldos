@@ -1,0 +1,169 @@
+--- a/src/dos/cdrom.cpp
++++ b/src/dos/cdrom.cpp
+@@ -29,6 +29,9 @@
+ #include "SDL.h"
+ #include "support.h"
+ #include "cdrom.h"
++#ifdef __circle__
++#include "bare_usb_cdrom.h"
++#endif
+ 
+ #ifndef WITH_FAKE_SDL
+ CDROM_Interface_SDL::CDROM_Interface_SDL(void) {
+@@ -146,6 +149,9 @@
+ #endif
+ 
+ int CDROM_GetMountType(char* path, int forceCD) {
++#ifdef __circle__
++	if (BareUsbCdromNumber(path)) return 1; // use the ISO filesystem reader
++#endif
+ // 0 - physical CDROM
+ // 1 - Iso file
+ // 2 - subdirectory
+--- a/src/dos/cdrom_image.cpp
++++ b/src/dos/cdrom_image.cpp
+@@ -28,6 +28,10 @@
+ #include <vector>
+ #include <sys/stat.h>
+ #include "cdrom.h"
++#ifdef __circle__
++#include "bare_usb_cdrom.h"
++#include <memory>
++#endif
+ #include "drives.h"
+ #include "support.h"
+ #include "setup.h"
+@@ -169,6 +173,46 @@
+ 
+ bool CDROM_Interface_Image::SetDevice(char* path, int /*forceCD*/)
+ {
++#ifdef __circle__
++	if (const unsigned device = BareUsbCdromNumber(path)) {
++		class UsbCdromTrack final : public CDROM_Interface_Image::TrackFile {
++		public:
++			UsbCdromTrack(unsigned device, int length) : device(device), length(length) {}
++
++			bool read(Bit8u *buffer, int offset, int count) override
++			{
++				return offset >= 0 && offset <= length && count > 0 && count <= length - offset
++				       && BareUsbCdromRead(device, buffer, offset, count);
++			}
++
++			int getLength() override { return length; }
++
++		private:
++			const unsigned device;
++			const int length;
++		};
++
++		const int length = BareUsbCdromLength(device);
++		if (length > 0) {
++			auto file = std::make_unique<UsbCdromTrack>(device, length);
++			if (CanReadPVD(file.get(), COOKED_SECTOR_SIZE, false)) {
++				const int sectors = length / COOKED_SECTOR_SIZE;
++				ClearTracks();
++				tracks.reserve(2);
++				tracks.push_back(Track{1, 0x40, 0, sectors, 0, COOKED_SECTOR_SIZE, false, file.release()});
++				tracks.push_back(Track{2, 0, sectors, 0, 0, COOKED_SECTOR_SIZE, false, nullptr});
++				return true;
++			}
++		}
++
++		char message[MAX_LINE_LENGTH];
++		snprintf(message, sizeof(message),
++		         "Could not read an ISO 9660 disc from %s. Check the drive and disc.\r\n", path);
++		Bit16u size = static_cast<Bit16u>(strlen(message));
++		DOS_WriteFile(STDOUT, reinterpret_cast<Bit8u *>(message), &size);
++		return false;
++	}
++#endif
+ 	if (LoadCueSheet(path)) return true;
+ 	if (LoadIsoFile(path)) return true;
+ 	
+@@ -479,7 +523,7 @@
+ 	int seek = 16 * sectorSize;	// first vd is located at sector 16
+ 	if (sectorSize == RAW_SECTOR_SIZE && !mode2) seek += 16;
+ 	if (mode2) seek += 24;
+-	file->read(pvd, seek, COOKED_SECTOR_SIZE);
++	if (!file->read(pvd, seek, COOKED_SECTOR_SIZE)) return false;
+ 	// pvd[0] = descriptor type, pvd[1..5] = standard identifier, pvd[6] = iso version (+8 for High Sierra)
+ 	return ((pvd[0] == 1 && !strncmp((char*)(&pvd[1]), "CD001", 5) && pvd[6] == 1) ||
+ 			(pvd[8] == 1 && !strncmp((char*)(&pvd[9]), "CDROM", 5) && pvd[14] == 1));
+--- a/src/dos/dos_programs.cpp
++++ b/src/dos/dos_programs.cpp
+@@ -30,6 +30,9 @@
+ #include "regs.h"
+ #include "callback.h"
+ #include "cdrom.h"
++#ifdef __circle__
++#include "bare_usb_cdrom.h"
++#endif
+ #include "dos_system.h"
+ #include "dos_inc.h"
+ #include "bios.h"
+@@ -1355,6 +1358,12 @@
+ 		// find all file parameters, assuming that all option parameters have been removed
+ 		while(cmd->FindCommand((unsigned int)(paths.size() + 2), temp_line) && temp_line.size()) {
+ 			
++#ifdef __circle__
++			if (fstype == "iso" && BareUsbCdromNumber(temp_line.c_str())) {
++				paths.push_back(temp_line);
++				continue;
++			}
++#endif
+ 			struct stat test;
+ #ifdef __LIBRETRO__
+ #ifndef WIN32
+--- a/src/dos/dos_mscdex.cpp
++++ b/src/dos/dos_mscdex.cpp
+@@ -29,6 +29,9 @@
+ #include "cpu.h"
+ 
+ #include "cdrom.h"
++#ifdef __circle__
++#include "bare_usb_cdrom.h"
++#endif
+ 
+ #define MSCDEX_LOG LOG(LOG_MISC,LOG_ERROR)
+ //#define MSCDEX_LOG
+@@ -312,7 +315,13 @@
+ 	};
+ 
+ 	if (!cdrom[numDrives]->SetDevice(physicalPath,forceCD)) {
+-//		delete cdrom[numDrives] ; mount seems to delete it
++#ifdef __circle__
++		if (BareUsbCdromNumber(physicalPath)) {
++			delete cdrom[numDrives];
++			cdrom[numDrives] = nullptr;
++			CDROM_Interface_Image::images[numDrives] = nullptr;
++		}
++#endif
+ 		return 3;
+ 	}
+ 
+--- a/src/dos/drive_iso.cpp
++++ b/src/dos/drive_iso.cpp
+@@ -20,6 +20,9 @@
+ #include <cctype>
+ #include <cstring>
+ #include "cdrom.h"
++#ifdef __circle__
++#include "bare_usb_cdrom.h"
++#endif
+ #include "dosbox.h"
+ #include "dos_system.h"
+ #include "support.h"
+@@ -181,7 +184,12 @@
+ 			char buffer[32] = { 0 };
+ 			strcpy(buffer, "Audio_CD");
+ 			Set_Label(buffer,discLabel,true);
+-		} else error = 6; //Corrupt image
++		} else {
++#ifdef __circle__
++			if (BareUsbCdromNumber(fileName)) MSCDEX_RemoveDrive(driveLetter);
++#endif
++			error = 6; // Corrupt image
++		}
+ 	}
+ }
+ 

@@ -70,7 +70,7 @@ DOS); más detalles en [Red e IPX](#red-e-ipx).
 - [Configuración: `config.txt` y `dosbox.conf`](#configuración-configtxt-y-dosboxconf)
 - [MIDI con SoundFont](#midi-con-soundfont)
 - [Red e IPX](#red-e-ipx)
-- [Imágenes de CD y de disquete (`IMGMOUNT`)](#imágenes-de-cd-y-de-disquete-imgmount)
+- [CD-ROM USB e imágenes de disco (`IMGMOUNT`)](#cd-rom-usb-e-imágenes-de-disco-imgmount)
 - [Teclas](#teclas)
 - [Mandos USB](#mandos-usb)
 - [El panel de estado](#el-panel-de-estado)
@@ -109,7 +109,8 @@ Lo que funciona hoy:
 | Utilidad de configuración estilo BIOS (`F2`/`DEL` al arrancar, `Ctrl+F1` en DOS) | funciona |
 | MT-32 / MT-32 ROM | no implementado (no hay emulación de MT-32 sin sistema operativo) |
 | Imágenes de CD y de disquete en la tarjeta (`IMGMOUNT`) | funciona |
-| Unidad de CD-ROM física, módem telefónico | no implementado |
+| Unidad de CD-ROM USB | discos de datos ISO 9660 en solo lectura |
+| Módem telefónico | no implementado |
 | Voodoo / 3dfx | no implementado |
 
 La máquina emulada es un 486DX2-66 (24000 ciclos, un 0,5 % por encima de 23880)
@@ -841,11 +842,28 @@ IPXNET PING
 Una vez conectado, lanza el asistente IPX del juego (por ejemplo `IPXSETUP.EXE` en
 DOOM). Comprobado en hardware real entre Pi 3, Pi 4B y Pi 400.
 
-## Imágenes de CD y de disquete (`IMGMOUNT`)
+## CD-ROM USB e imágenes de disco (`IMGMOUNT`)
 
-No hay unidad de CD-ROM física.  Una **imagen** en la tarjeta la monta el propio
-DOSBox y el juego la lee como si fuera un disco - ISO9660 para un CD, una imagen
-cruda para un disquete - con el `IMGMOUNT` de DOSBox.
+Conecta una unidad óptica USB compatible con Mass Storage Bulk-Only Transport
+antes de arrancar. Inserta un disco de datos ISO 9660 y móntalo desde DOS:
+
+```dos
+IMGMOUNT D USBCD1 -t cdrom
+DIR D:\
+```
+
+`USBCD1` es la primera unidad óptica detectada. Las siguientes se numeran
+`USBCD2`, etc. Ejecuta `IMGMOUNT -u D` antes de expulsar o cambiar el disco y
+monta el siguiente. Las unidades físicas permiten leer discos de datos.
+Se admite una pista ISO 9660 y medios de menos de 2 GiB.
+Para pistas de audio de CD, usa una imagen CUE/BIN.
+
+Con USBODE, espera a que el emulador esté listo y su imagen esté montada antes
+de arrancar BM-DOS. Si USBODE arranca después, mantenlo encendido y conectado,
+y reinicia BM-DOS con Ctrl+Alt+Del antes de montar el disco. Los dispositivos
+USB se detectan durante el arranque.
+
+DOSBox también monta imágenes de disco guardadas en la tarjeta SD.
 
 Las rutas son **rutas del sistema de ficheros desde la raíz de la tarjeta**, no
 rutas de DOS:
