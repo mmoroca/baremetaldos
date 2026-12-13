@@ -148,6 +148,16 @@ constexpr bool IsIdleAfter (unsigned nStillFrames)
 	return nStillFrames >= IdleFramesForPrompt;
 }
 
+// Audio can be busy over a completely static DOS screen. Preserve the user's
+// configured frequency ceiling and step down normally when thermal veto fires.
+constexpr int AudioTarget(bool active, unsigned current, unsigned levels,
+			  unsigned temperature, unsigned veto)
+{
+	if (!active || levels == 0) return -1;
+	if (temperature != 0 && temperature >= veto) return current > 0 ? int(current - 1) : 0;
+	return int(levels - 1);
+}
+
 
 /// \brief TRUE when this frame proves the emulated machine is doing nothing.
 ///

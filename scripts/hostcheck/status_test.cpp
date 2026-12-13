@@ -430,6 +430,30 @@ int main (void)
 		s_bScaledAllocFailed = FALSE;
 	}
 
+	std::printf ("\n[6c] duplicate frames retain pixels without scaling or DMA\n");
+	{
+		BareVideoPresent (FakeSrc, 320, 200, 320u * sizeof (u32));
+		const std::vector<u32> PixelsBefore (g_pPixels, g_pPixels + g_nWidth * g_nHeight);
+		const unsigned nCallsBefore = g_nSetAreaCalls;
+		const u64 nPresentedBefore = s_nFramesPresented;
+		const u64 nDuplicatesBefore = s_nDuplicatePresents;
+		BareVideoTimingTake (&nScaleUs, &nBlitUs);
+		for (unsigned n = 0; n < 70; ++n)
+			BareVideoPresent (nullptr, 320, 200, 320u * sizeof (u32));
+		Check (std::memcmp (PixelsBefore.data (), g_pPixels, PixelsBefore.size () * sizeof (u32)) == 0,
+		       "one second of duplicate frames leaves the displayed image intact");
+		Check (g_nSetAreaCalls == nCallsBefore && s_nFramesPresented == nPresentedBefore,
+		       "duplicates do not upload or count new pictures");
+		Check (s_nDuplicatePresents == nDuplicatesBefore + 70,
+		       "duplicate callbacks still record frontend progress");
+		BareVideoTimingTake (&nScaleUs, &nBlitUs);
+		Check (nScaleUs == 0 && nBlitUs == 0, "duplicates perform no scaling or blit work");
+		FakeSrc[0] = 0x00ABCDEFu;
+		BareVideoPresent (FakeSrc, 320, 200, 320u * sizeof (u32));
+		Check (g_nSetAreaCalls > nCallsBefore && s_nFramesPresented == nPresentedBefore + 1,
+		       "the next changed frame resumes normal presentation");
+	}
+
 	std::printf ("\n[7] tabla horizontal precalculada y MixRow SWAR coinciden con la referencia\n");
 	{
 		struct TScaleCase

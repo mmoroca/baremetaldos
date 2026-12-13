@@ -1,0 +1,119 @@
+diff --git a/src/hardware/mixer.cpp b/src/hardware/mixer.cpp
+index f40c0843..c94fdea0 100644
+--- a/src/hardware/mixer.cpp
++++ b/src/hardware/mixer.cpp
+@@ -43,6 +43,9 @@
+ #include "mem.h"
+ #include "pic.h"
+ #include "dosbox.h"
++#ifdef __circle__
++#include "bare_env.h"
++#endif
+ #include "mixer.h"
+ #include "timer.h"
+ #include "setup.h"
+@@ -75,7 +78,14 @@
+ #endif
+ 
+ 
++#ifdef __circle__
++static Bit64u s_CircleClippedSamples = 0;
++#endif
++
+ static INLINE Bit16s MIXER_CLIP(Bits SAMP) {
++#ifdef __circle__
++	if (SAMP > MAX_AUDIO || SAMP < MIN_AUDIO) ++s_CircleClippedSamples;
++#endif
+ 	if (SAMP < MAX_AUDIO) {
+ 		if (SAMP > MIN_AUDIO)
+ 			return SAMP;
+@@ -525,12 +535,27 @@ static void MIXER_MixData(Bitu needed) {
+ 	mixer.done = needed;
+ }
+ 
++#ifdef __circle__
++static void CircleSubmitAudio() {
++	// Feed the device during emulation, before a video frame or disk access
++	// can delay libretro's end-of-frame audio upload. Keep the same PCM clock.
++	if (mixer.done < mixer.freq / 100) return;
++	Bit16s samples[512 * 2];
++	const Bitu frames = std::min(mixer.done, Bitu(512));
++	MIXER_CallBack(NULL, reinterpret_cast<Uint8 *>(samples), int(frames * 4));
++	BareAudioQueue(samples, unsigned(frames));
++}
++#endif
++
+ static void MIXER_Mix(void) {
+ 	SDL_LockAudio();
+ 	MIXER_MixData(mixer.needed);
+ 	mixer.tick_counter += mixer.tick_add;
+ 	mixer.needed+=(mixer.tick_counter >> TICK_SHIFT);
+ 	mixer.tick_counter &= TICK_MASK;
++#ifdef __circle__
++	CircleSubmitAudio();
++#endif
+ 	SDL_UnlockAudio();
+ }
+ 
+@@ -562,6 +587,9 @@ static void SDLCALL
+ void
+ #endif
+ MIXER_CallBack(void * /*userdata*/, Uint8 *stream, int len) {
++#ifdef __circle__
++	if (len <= 0) return;
++#endif
+ 	Bitu need=(Bitu)len/MIXER_SSIZE;
+ 	Bit16s * output=(Bit16s *)stream;
+ 	Bitu reduce;
+@@ -571,6 +599,18 @@ MIXER_CallBack(void * /*userdata*/, Uint8 *stream, int len) {
+ 	Bitu index = (index_add%need)?need:0;
+ 
+ 	Bits sample;
++#ifdef __circle__
++	// libretro drains every available frame, rather than asking SDL to pull a
++	// fixed chunk. The SDL feedback below therefore sees an empty prebuffer on
++	// every call and permanently boosts sample production above the hardware
++	// clock. Keep one output frame per emulated frame on the bare-metal port.
++	mixer.tick_add = calc_tickadd(mixer.freq);
++	if (need > mixer.done) {
++		memset(stream, 0, len);
++		return;
++	}
++	reduce = need;
++#else
+ 	/* Enough room in the buffer ? */
+ 	if (mixer.done < need) {
+ //		LOG_MSG("Full underrun need %d, have %d, min %d", need, mixer.done, mixer.min_needed);
+@@ -625,6 +665,8 @@ MIXER_CallBack(void * /*userdata*/, Uint8 *stream, int len) {
+ 		reduce = mixer.done - 2* mixer.min_needed;
+ 		mixer.tick_add = calc_tickadd(mixer.freq-(mixer.min_needed/5));
+ 	}
++#endif
++
+ 	/* Reduce done count in all channels */
+ 	for (MixerChannel * chan=mixer.channels;chan;chan=chan->next) {
+ 		if (chan->done>reduce) chan->done-=reduce;
+@@ -702,6 +744,23 @@ public:
+ 	}
+ 
+ 	void Run(void) {
++#ifdef __circle__
++		if (cmd->FindExist("/AUDIOSTATS")) {
++			unsigned free = 0, size = 0, pending = 0;
++			u64 queued = 0, dropped = 0, since = 0, underruns = 0, missing = 0, gap = 0;
++			BareAudioQueueFrames(&free, &size);
++			BareAudioStats(&queued, &dropped, &since);
++			BareAudioBufferStats(&pending, &underruns, &missing, &gap);
++			WriteOut("Audio: %s, %u Hz\n", BareAudioDeviceName(), unsigned(mixer.freq));
++			WriteOut("Hardware queued: %u/%u frames; pending: %u\n", size-free, size, pending);
++			WriteOut("Dropped samples: %llu; clipped PCM samples: %llu\n",
++				(unsigned long long)dropped, (unsigned long long)s_CircleClippedSamples);
++			WriteOut("DMA underruns: %llu; missing frames: %llu\n",
++				(unsigned long long)underruns, (unsigned long long)missing);
++			WriteOut("Largest input gap: %llu ms\n", (unsigned long long)(gap/1000));
++			return;
++		}
++#endif
+ 		if(cmd->FindExist("/LISTMIDI")) {
+ 			ListMidi();
+ 			return;

@@ -1,0 +1,45 @@
+--- a/src/dos/dos_programs.cpp
++++ b/src/dos/dos_programs.cpp
+@@ -42,6 +42,9 @@
+ #include "control.h"
+ #include "inout.h"
+ #include "dma.h"
++#ifdef __circle__
++#include "bare_usb_disk.h"
++#endif
+ 
+ #ifdef __LIBRETRO__
+ #include "deps/char8_t-remediation/char8_t-remediation.h"
+@@ -104,6 +107,10 @@
+ 		switch (DriveManager::UnmountDrive(i_drive)) {
+ 			case 1: return MSG_Get("PROGRAM_MOUNT_UMOUNT_NO_VIRTUAL");
+ 			case 2: return MSG_Get("MSCDEX_ERROR_MULTIPLE_CDROMS");
++#ifdef __circle__
++			case 3: return "Close all open files on USB drive %c before unmounting.\n";
++			case 4: return "Could not flush USB drive %c; keep it connected and retry.\n";
++#endif
+ 		}
+ 		Drives[i_drive] = 0;
+ 		mem_writeb(Real2Phys(dos.tables.mediaid)+i_drive*9,0);
+@@ -237,6 +244,10 @@
+ 			};
+ 			return;
+ 		}
++
++		#ifdef __circle__
++		if (BareUsbDiskMountCommand(this)) return;
++		#endif
+ 
+ 		std::string type="dir";
+ 		cmd->FindString("-t",type,true);
+--- a/src/dos/drive_local.cpp
++++ b/src/dos/drive_local.cpp
+@@ -456,7 +456,7 @@
+ 
+ localDrive::localDrive(const char * startdir,Bit16u _bytes_sector,Bit8u _sectors_cluster,Bit16u _total_clusters,Bit16u _free_clusters,Bit8u _mediaid) {
+ 	strcpy(basedir,startdir);
+-	sprintf(info,"local directory %s",startdir);
++	snprintf(info,sizeof(info),"local directory %s",startdir);
+ 	allocation.bytes_sector=_bytes_sector;
+ 	allocation.sectors_cluster=_sectors_cluster;
+ 	allocation.total_clusters=_total_clusters;

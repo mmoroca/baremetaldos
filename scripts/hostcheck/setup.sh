@@ -591,9 +591,13 @@ public:
 	int Write (const void *pBuffer, size_t nCount);
 	unsigned GetQueueSizeFrames (void);
 	unsigned GetQueueFramesAvail (void);
+	unsigned GetHWTXChannels (void) const;
 	boolean Start (void);
 	boolean Cancel (void);
 	boolean IsActive (void);
+protected:
+	virtual unsigned GetChunk (s16 *pBuffer, unsigned nChunkSize);
+	virtual unsigned GetChunk (u32 *pBuffer, unsigned nChunkSize);
 };
 EOF
 

@@ -243,6 +243,9 @@ constexpr TVariable VARIABLES[] =
 	{ "cpu_cycles_fine",		"4" },
 	{ "cpu_cycles_multiplier_fine",	"1000" },
 	{ "vga_hz",			"0" },   // off: the core uses each mode's own rate
+	// The framebuffer retains its pixels between uploads. Avoid repeatedly
+	// scaling unchanged text screens while the emulator needs to feed audio.
+	{ "frame_duping",		"true" },
 	// IPX over UDP tunneling (C_IPX=1).  CoreOptionValue(bool)::toString()
 	// produces "true"/"false" (CoreOptionValue.h:153); without this entry
 	// libretro.cpp:875 overwrites [ipx] ipx= in dosbox.conf with "false" if

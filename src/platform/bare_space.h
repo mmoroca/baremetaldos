@@ -23,6 +23,9 @@
 #ifndef _bare_space_h
 #define _bare_space_h
 
+extern "C" bool bare_storage_dos_space_for_path(const char *path,
+	unsigned int *bytes, unsigned int *sectors, unsigned int *total, unsigned int *free);
+
 /// \brief Un volumen, descrito como lo describe INT 21h AH=36h.
 struct TBareDosSpace
 {

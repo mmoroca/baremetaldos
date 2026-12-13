@@ -35,6 +35,7 @@
 #include "platform/bare_net.h"
 #include "platform/bare_sdlnet.h"
 #include "platform/bare_storage.h"
+#include "platform/bare_usb_disk.h"
 
 #include <circle/logger.h>
 #include <circle/timer.h>
@@ -146,6 +147,9 @@ void CKernel::Cleanup (void)
 	// Close the log file BEFORE flushing FatFs/SD so its final buffered bytes
 	// are closed and synced to the card together with any DOS save files.
 	BareLogClose ();
+	const bool bUsbFlushed = BareUsbDiskShutdown ();
+	if (!bUsbFlushed)
+		CLogger::Get ()->Write (GetKernelName (), LogWarning, "USB disk flush failed");
 
 	{
 		const bare_storage::TReport Report = bare_storage::Flush ();
@@ -192,7 +196,9 @@ void CKernel::Cleanup (void)
 		// .65g: the failure line names the reason instead of pointing at a log
 		// that has to be read on another machine.  It is still one sentence,
 		// for the reason above, but the sentence is now the whole answer.
-		BareVideoFooter (0, bFlushed
+		BareVideoFooter (0, !bUsbFlushed
+			? "USB disk flush failed - do NOT cut power yet"
+			: bFlushed
 			? "DONE - the card is flushed, it is safe to cut the power"
 			: bare_storage::FooterFailure (Report));
 	}

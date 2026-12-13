@@ -1,0 +1,33 @@
+--- a/addon/fatfs/ff.h
++++ b/addon/fatfs/ff.h
+@@ -327,6 +327,9 @@
+ FRESULT f_lseek (FIL* fp, FSIZE_t ofs);								/* Move file pointer of the file object */
+ FRESULT f_truncate (FIL* fp);										/* Truncate the file */
+ FRESULT f_sync (FIL* fp);											/* Flush cached data of the writing file */
++#if !FF_FS_READONLY
++FRESULT f_syncfs (const TCHAR* path); /* Flush volume metadata; callers close/sync open files first */
++#endif
+ FRESULT f_opendir (DIR* dp, const TCHAR* path);						/* Open a directory */
+ FRESULT f_closedir (DIR* dp);										/* Close an open directory */
+ FRESULT f_readdir (DIR* dp, FILINFO* fno);							/* Read a directory item */
+--- a/addon/fatfs/ff.c
++++ b/addon/fatfs/ff.c
+@@ -3797,6 +3797,18 @@
+ 
+ 
+ 
++#if !FF_FS_READONLY
++/* Flush cached volume metadata without creating a probe file. */
++FRESULT f_syncfs (const TCHAR* path)
++{
++	FATFS* fs;
++	FRESULT res = mount_volume(&path, &fs, 0);
++	if (res == FR_OK) res = sync_fs(fs);
++	LEAVE_FF(fs, res);
++}
++#endif
++
++
+ /*-----------------------------------------------------------------------*/
+ /* API: Open or Create a File                                            */
+ /*-----------------------------------------------------------------------*/

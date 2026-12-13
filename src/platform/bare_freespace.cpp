@@ -31,10 +31,10 @@
 ///
 /// extern "C" para que un desacuerdo de tipos entre el port y el núcleo sea un
 /// error de enlace y no un nombre con sufijos que no case con nada.
-extern "C" bool bare_storage_dos_space (unsigned int *pBytesPerSector,
+extern "C" bool bare_storage_dos_space_for_path (const char *path, unsigned int *pBytesPerSector,
 	unsigned int *pSectorsPerCluster, unsigned int *pTotalClusters, unsigned int *pFreeClusters)
 {
-	if (pBytesPerSector == nullptr || pSectorsPerCluster == nullptr ||
+	if (path == nullptr || pBytesPerSector == nullptr || pSectorsPerCluster == nullptr ||
 	    pTotalClusters == nullptr || pFreeClusters == nullptr)
 	{
 		return false;
@@ -43,7 +43,7 @@ extern "C" bool bare_storage_dos_space (unsigned int *pBytesPerSector,
 	FATFS *pFatFs = nullptr;
 	DWORD nFreeClusters = 0;
 
-	if (f_getfree ("SD:", &nFreeClusters, &pFatFs) != FR_OK || pFatFs == nullptr)
+	if (f_getfree (path, &nFreeClusters, &pFatFs) != FR_OK || pFatFs == nullptr)
 	{
 		return false;
 	}
@@ -63,4 +63,10 @@ extern "C" bool bare_storage_dos_space (unsigned int *pBytesPerSector,
 	*pTotalClusters = Space.nTotalClusters;
 	*pFreeClusters = Space.nFreeClusters;
 	return true;
+}
+
+extern "C" bool bare_storage_dos_space (unsigned int *bytes, unsigned int *sectors,
+	unsigned int *total, unsigned int *free)
+{
+	return bare_storage_dos_space_for_path("SD:", bytes, sectors, total, free);
 }

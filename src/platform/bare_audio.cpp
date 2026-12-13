@@ -9,25 +9,9 @@
 // MT-32) and hands us finished 16-bit signed stereo blocks through the
 // libretro audio batch callback.  We push those into a Circle sound device.
 //
-// Two properties matter:
-//
-//  * A batch larger than the free queue space is split, and when there is no
-//    space at all the rest of it is DROPPED.  It used to block instead - that
-//    is how an audio device paces a program on a desktop with a preemptive
-//    OS, and it was the first thing to suspect when the emulator froze with
-//    the picture already on screen.  But this port runs everything on Circle's
-//    *cooperative* scheduler: a task that blocks in a delay loop keeps the CPU
-//    for ever unless it yields, and the emulator task is exactly the task that
-//    would have to run to drain the queue.  A single empty slot was enough to
-//    stop the machine for good.  Audio is worth less than a running emulator,
-//    so the queue gets what it has room for and the rest is counted and
-//    discarded.  If that ever turns into audible dropouts on real hardware,
-//    the fix is a rate match (the mixer should run at the device rate) or a
-//    bigger queue, not a blocking wait.
-//
-//  * The hardware runs at one rate.  DOSBox's mixer is configured to that
-//    same rate, so no resampling happens in this file: what the core mixes
-//    at 44.1 or 48 kHz goes out untouched.
+// Audio submission never waits for the cooperative emulator task. An 80 ms
+// prebuffer absorbs short USB/SD delays, and partial hardware writes retain
+// their tails in a bounded software FIFO. The mixer uses the hardware rate.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -35,6 +19,9 @@
 // (at your option) any later version.
 //
 #include "bare_env.h"
+#include "bare_audio_activity.h"
+#include "bare_audio_buffer.h"
+#include "bare_audio_device.h"
 
 #include <circle/interrupt.h>
 #include <circle/logger.h>
@@ -65,6 +52,11 @@ const char *s_pDeviceName = "none";
 u64 s_nQueuedFrames = 0;
 u64 s_nDroppedFrames = 0;
 u64 s_nLastDrainMicros = 0;
+bare_audio::PcmActivity s_Activity;
+bare_audio::BufferedOutput s_Output;
+bare_audio::DmaStats s_DmaStats;
+u64 s_nLastInputMicros = 0;
+u64 s_nMaxInputGapMicros = 0;
 
 // How much audio we let Circle queue ahead, in milliseconds.  Too small and
 // a long emulated frame underruns (clicks); too large and the sound lags the
@@ -150,6 +142,11 @@ void TryDevice (CSoundBaseDevice *pDevice, const char *pName)
 boolean BareAudioInit (unsigned nSampleRate, CInterruptSystem *pInterrupt)
 {
 	s_pSound = nullptr;
+	s_Activity = {};
+	s_Output.Reset (nSampleRate);
+	s_DmaStats.Reset ();
+	s_nLastInputMicros = s_nMaxInputGapMicros = 0;
+	s_nQueuedFrames = s_nDroppedFrames = s_nLastDrainMicros = 0;
 
 	// Device priority, and it is a decision rather than a default: HDMI first
 	// (it is what the board is plugged into nine times out of ten), then the
@@ -181,27 +178,27 @@ boolean BareAudioInit (unsigned nSampleRate, CInterruptSystem *pInterrupt)
 	// Forced from the Makefile: make AUDIO_DEVICE=pwm.  There is no runtime
 	// switch because there is nothing to query: a display can announce audio
 	// it cannot play, and a jack can be empty.
-	TryDevice (new CPWMSoundBaseDevice (pInterrupt, nSampleRate, ChunkSize),
+	TryDevice (new bare_audio::MonitoredDevice<CPWMSoundBaseDevice> (s_DmaStats, pInterrupt, nSampleRate, ChunkSize),
 		   "PWM (jack, forced)");
 	if (s_pSound == nullptr)
 	{
-		TryDevice (new CHDMISoundBaseDevice (pInterrupt, nSampleRate, ChunkSize), "HDMI");
+		TryDevice (new bare_audio::MonitoredDevice<CHDMISoundBaseDevice> (s_DmaStats, pInterrupt, nSampleRate, ChunkSize), "HDMI");
 	}
 	if (s_pSound == nullptr)
 	{
-		TryDevice (new CI2SSoundBaseDevice (pInterrupt, nSampleRate, ChunkSize, FALSE), "I2S");
+		TryDevice (new bare_audio::MonitoredDevice<CI2SSoundBaseDevice> (s_DmaStats, pInterrupt, nSampleRate, ChunkSize, FALSE), "I2S");
 	}
 #else
-	TryDevice (new CHDMISoundBaseDevice (pInterrupt, nSampleRate, ChunkSize),
+	TryDevice (new bare_audio::MonitoredDevice<CHDMISoundBaseDevice> (s_DmaStats, pInterrupt, nSampleRate, ChunkSize),
 		   "HDMI");
 	if (s_pSound == nullptr)
 	{
-		TryDevice (new CPWMSoundBaseDevice (pInterrupt, nSampleRate, ChunkSize),
+		TryDevice (new bare_audio::MonitoredDevice<CPWMSoundBaseDevice> (s_DmaStats, pInterrupt, nSampleRate, ChunkSize),
 			   "PWM (jack)");
 	}
 	if (s_pSound == nullptr)
 	{
-		TryDevice (new CI2SSoundBaseDevice (pInterrupt, nSampleRate, ChunkSize, FALSE), "I2S");
+		TryDevice (new bare_audio::MonitoredDevice<CI2SSoundBaseDevice> (s_DmaStats, pInterrupt, nSampleRate, ChunkSize, FALSE), "I2S");
 	}
 #endif
 
@@ -228,86 +225,46 @@ void BareAudioDeinit (void)
 	}
 }
 
+namespace {
+int WriteBufferedAudio (const int16_t *samples, unsigned bytes)
+{
+	const int result = s_pSound->Write (samples, bytes);
+	if (result > 0) {
+		s_nLastDrainMicros = BareMicros ();
+		s_DmaStats.Enable ();
+	}
+	return result;
+}
+}
+
+void BareAudioPump (void)
+{
+	if (s_pSound == nullptr) return;
+	s_Output.Pump (WriteBufferedAudio);
+	s_nQueuedFrames = s_Output.Written ();
+}
+
 void BareAudioQueue (const s16 *pFrames, unsigned nFrames)
 {
-	if (s_pSound == nullptr || nFrames == 0)
-	{
-		// Muted build.  Nothing to wait for and nothing to pace: the frame
-		// loop is responsible for running the emulator at real time, and a
-		// delay here made the emulator run at whatever fraction of speed the
-		// sound card would have imposed.  Count stereo samples (2 per frame)
-		// to match the active-device drop counter below.
+	if (s_pSound == nullptr || pFrames == nullptr || nFrames == 0) {
 		s_nDroppedFrames += static_cast<u64> (nFrames) * 2;
 		return;
 	}
+	const u64 now = BareMicros ();
+	s_Activity.Observe (pFrames, nFrames, now);
+	if (s_nLastInputMicros != 0 && now - s_nLastInputMicros > s_nMaxInputGapMicros)
+		s_nMaxInputGapMicros = now - s_nLastInputMicros;
+	s_nLastInputMicros = now;
+	s_Output.Queue (pFrames, nFrames, WriteBufferedAudio);
+	s_nQueuedFrames = s_Output.Written ();
+}
 
-	// Frames, not bytes, and in the unit the *device* counts in.  This used to
-	// divide both counters by the size of an input frame (2 channels x s16),
-	// which is wrong for a device whose hardware format differs from the write
-	// format - HDMI takes 32-bit words, so its frame is 8 bytes and every
-	// "frame" counted here was half a frame in reality.  GetQueueSizeFrames()
-	// and GetQueueFramesAvail() both speak hardware frames, so these counters
-	// are in the same unit as the two numbers shown next to them.
-	constexpr unsigned WriteFrameBytes = 2 * sizeof (s16);	// 16-bit stereo in
-
-	size_t nBytes = static_cast<size_t> (nFrames) * WriteFrameBytes;
-	auto *pData = reinterpret_cast<const u8 *> (pFrames);
-
-	// No guessing about free space: Write() is the authority.  It takes the
-	// device's spin lock, converts format if it has to, and copies as many
-	// whole frames as fit, returning the number of *write-format* bytes it
-	// accepted.  Whatever it does not take is dropped and counted.
-	//
-	// This is a correction of a real bug.  The previous version asked
-	// GetQueueFramesAvail() how much room was left, and that function returns
-	// the frames *currently in* the queue - the opposite.  So the queue always
-	// looked full, every frame was discarded, Write() was never called with a
-	// single sample, and the panel showed "drop" climbing for ever while
-	// nothing came out of either the HDMI or the jack.  There was no sound
-	// because there was no data, not because of the device.
-	const int nResult = s_pSound->Write (pData, nBytes);
-	if (nResult > 0)
-	{
-		nBytes -= static_cast<size_t> (nResult);
-		s_nQueuedFrames += static_cast<u64> (nResult) / WriteFrameBytes;
-		s_nLastDrainMicros = BareMicros ();
-	}
-
-	if (nBytes != 0)
-	{
-		// Counted in *samples this call could not hand over*, not in frames.
-		//
-		// .58: the number in the panel was 2 285 317 after a few minutes of a
-		// pinball table - more drops than audio frames that exist in that time
-		// - because the old code divided the refused bytes by the size of one
-		// 16-bit stereo frame (4) and then the panel called the result "drop".
-		// Two errors stacked: the unit was frames-not-samples, and a
-		// half-filled queue produced a drop figure that looked like failure
-		// when it was the normal steady state (see below).
-		//
-		// What it is now: one unit per *sample that was discarded*.  Small
-		// fractions during normal operation, which is the truth: a queue that
-		// runs near full discards a few samples per call, and the sound is
-		// fine.
-		s_nDroppedFrames += static_cast<u64> (nBytes) / sizeof (s16);
-	}
-
-	// And a note on why it is never zero, which is the question worth
-	// ("siguen apareciendo drops constantes al iniciar y sin hacer nada, es
-	// normal?").
-	//
-	// It IS normal, and it is structural rather than a bug: Circle's device
-	// asks for data in chunks (384 x 8 stereo frames for HDMI) against a queue
-	// of 120 ms, while DOSBox hands us whatever its mixer produced for one
-	// emulated frame.  The two sizes are unrelated, so the queue hovers near
-	// full and the tail of almost every batch does not fit.  Dropping the tail
-	// is the design decision taken back in .43 (blocking here froze the machine
-	// on a cooperative scheduler), and it costs a few samples of a buffer that
-	// is 120 ms long - inaudible.
-	//
-	// The number to watch is not "drop" but "free": if the free column
-	// oscillates, the device is consuming.  A free count stuck at 0 with drop
-	// climbing fast is the failure.  The panel says both.
+void BareAudioBufferStats (unsigned *pPendingFrames, u64 *pUnderruns, u64 *pMissingFrames, u64 *pMaxGapMicros)
+{
+	if (pPendingFrames) *pPendingFrames = s_Output.Pending ();
+	if (pUnderruns) *pUnderruns = s_DmaStats.Underruns ();
+	if (pMissingFrames) *pMissingFrames = s_DmaStats.Missing ();
+	if (pMaxGapMicros) *pMaxGapMicros = s_nMaxInputGapMicros;
 }
 
 void BareAudioDrain (void)
@@ -348,9 +305,14 @@ const char *BareAudioDeviceName (void)
 	return s_pDeviceName;
 }
 
+boolean BareAudioRecentActivity (void)
+{
+	return s_Activity.Recent (BareMicros ());
+}
+
 u64 BareAudioDroppedSamples (void)
 {
-	return s_nDroppedFrames;
+	return s_nDroppedFrames + s_Output.Dropped () * 2;
 }
 
 void BareAudioStats (u64 *pQueuedFrames, u64 *pDroppedFrames, u64 *pMicrosSinceWrite)
@@ -362,7 +324,7 @@ void BareAudioStats (u64 *pQueuedFrames, u64 *pDroppedFrames, u64 *pMicrosSinceW
 
 	if (pDroppedFrames != nullptr)
 	{
-		*pDroppedFrames = s_nDroppedFrames;
+		*pDroppedFrames = BareAudioDroppedSamples ();
 	}
 
 	if (pMicrosSinceWrite != nullptr)
