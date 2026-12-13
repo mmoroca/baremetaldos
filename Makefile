@@ -580,6 +580,7 @@ APP_SRCS := \
 	src/platform/bare_net.cpp \
 	src/platform/bare_sdlnet.cpp \
 	src/platform/bare_fs.cpp \
+	src/platform/bare_usb_cdrom.cpp \
 	src/platform/bare_freespace.cpp \
 	src/platform/bare_sysinfo.cpp \
 	src/platform/bare_dynarec.cpp \
@@ -589,6 +590,7 @@ APP_SRCS := \
 
 # DOSBox-core's libretro platform layer: the parts we keep.
 DOSBOX_PLATFORM_SRCS := \
+	src/dosbox-stub/usb_cdplay.cpp \
 	$(DOSBOX_DIR)/libretro/src/CoreOptionCategory.cpp \
 	$(DOSBOX_DIR)/libretro/src/CoreOptionDefinition.cpp \
 	$(DOSBOX_DIR)/libretro/src/CoreOptionValue.cpp \
@@ -1418,6 +1420,13 @@ check-sdlnet:
 		scripts/hostcheck/sdlnet_test.cpp src/platform/bare_sdlnet.cpp
 	@./build/sdlnet_test
 
+.PHONY: check-usb-cdrom
+.PHONY: check-audio-clock
+check-audio-clock:
+	@HOST_CXX="$(HOST_CXX)" DOSBOX_DIR="$(DOSBOX_DIR)" sh scripts/hostcheck/check-audio-clock.sh
+check-usb-cdrom:
+	@HOST_CXX="$(HOST_CXX)" DOSBOX_DIR="$(DOSBOX_DIR)" CIRCLEHOME="$(CIRCLEHOME)" sh scripts/hostcheck/check-usb-cdrom.sh
+
 check-setup:
 	@mkdir -p build
 	@$(HOST_CXX) -std=gnu++23 -O0 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror \
@@ -1437,7 +1446,7 @@ check-input:
 # Everything that can be checked without the ARM toolchain, in the order that
 # makes failure cheapest to read: the contract, then our kernel, then the
 # config parser.  This is the target to run before a cross build.
-check-host: check-platform check-kernel check-bootconf check-logtee check-net check-sdlnet check-setup check-input check-scaling check-dynarec \
+check-host: check-platform check-kernel check-bootconf check-logtee check-net check-sdlnet check-setup check-input check-usb-cdrom check-audio-clock check-scaling check-dynarec \
             check-coreopts check-status check-sf2reader check-resample check-storage \
             check-governor check-portorder check-dynarec-hook
 print-srcs:

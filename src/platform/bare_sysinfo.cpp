@@ -710,8 +710,9 @@ const char *BareSysInfoGovernorState (void)
 	//   comf  comfortable: there is room, the governor may step down
 	// Before .65f only idle/busy existed, and "busy over3614" was the panel
 	// saying "climbing" about a machine that had nowhere left to climb.
-	const bool bIdle = s_bCLIActive || governor::IsIdleAfter (s_nStillFrames);
-	const char *pState = governor::Label (bIdle,
+	const bool bAudioActive = BareAudioRecentActivity ();
+	const bool bIdle = !bAudioActive && (s_bCLIActive || governor::IsIdleAfter (s_nStillFrames));
+	const char *pState = bAudioActive ? "audio" : governor::Label (bIdle,
 					     s_nLevel + 1 >= s_nLevels,
 					     s_nLastVerdict);
 
@@ -732,6 +733,17 @@ void BareSysInfoGovernorTick (unsigned nFrameMicros, unsigned nBudgetMicros,
 {
 	if (!s_bGovernorReady || s_bInTransition)
 	{
+		return;
+	}
+	const int nAudioTarget = governor::AudioTarget (BareAudioRecentActivity (),
+		s_nLevel, s_nLevels, s_nTemperature, s_nVetoCelsius);
+	if (nAudioTarget >= 0)
+	{
+		s_nStillFrames = 0;
+		s_nOverrunFrames = s_nComfortFrames = 0;
+		const bool bHot = s_nTemperature != 0 && s_nTemperature >= s_nVetoCelsius;
+		if (!bHot || NowMicros () - s_nLevelSince >= RefreshMicros)
+			SetLevel (static_cast<unsigned> (nAudioTarget));
 		return;
 	}
 

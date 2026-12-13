@@ -302,8 +302,8 @@ const char *BareProbeDir (const char *pPath);
 boolean BareAudioInit (unsigned nSampleRate, CInterruptSystem *pInterrupt);
 void    BareAudioDeinit (void);
 
-/// \brief Queue stereo frames.  NEVER blocks: whatever does not fit in the
-///\t   device queue is dropped and counted (see BareAudioStats).
+/// \brief Queue stereo frames without waiting. Partial device writes remain
+///\t   buffered; software FIFO overflow is dropped and counted.
 void    BareAudioQueue (const s16 *pFrames, unsigned nFrames);
 
 /// \brief Kept for symmetry with the old blocking design; now a no-op.
@@ -311,6 +311,9 @@ void    BareAudioDrain (void);
 
 /// \brief Which sound device was started ("none" if audio is muted).
 const char *BareAudioDeviceName (void);
+boolean BareAudioRecentActivity (void);
+void BareAudioPump (void);
+void BareAudioBufferStats (unsigned *pPendingFrames, u64 *pUnderruns, u64 *pMissingFrames, u64 *pMaxGapMicros);
 
 /// \brief Room in the device queue, in the device's own frames.  Returns 0 if
 ///\t   there is no device.  This is the one number that answers "is the sound
@@ -327,7 +330,7 @@ void    BareAudioStats (u64 *pQueuedFrames, u64 *pDroppedFrames,
 /// \brief Samples discarded since start-up, monotonically.  In SAMPLES, not
 ///\t   frames and not bytes: the caller turns the difference between two
 ///\t   readings into a rate, and a rate is the only form of this number that
-///\t   can be judged.  See BareAudioQueue for why it is never zero.
+///\t   can be judged. Zero means no submitted samples were discarded.
 u64     BareAudioDroppedSamples (void);
 
 // ---------------------------------------------------------------------------

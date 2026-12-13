@@ -70,7 +70,7 @@ DOS); más detalles en [Red e IPX](#red-e-ipx).
 - [Configuración: `config.txt` y `dosbox.conf`](#configuración-configtxt-y-dosboxconf)
 - [MIDI con SoundFont](#midi-con-soundfont)
 - [Red e IPX](#red-e-ipx)
-- [Imágenes de CD y de disquete (`IMGMOUNT`)](#imágenes-de-cd-y-de-disquete-imgmount)
+- [CD-ROM USB e imágenes de disco (`IMGMOUNT`)](#cd-rom-usb-e-imágenes-de-disco-imgmount)
 - [Teclas](#teclas)
 - [Mandos USB](#mandos-usb)
 - [El panel de estado](#el-panel-de-estado)
@@ -109,7 +109,8 @@ Lo que funciona hoy:
 | Utilidad de configuración estilo BIOS (`F2`/`DEL` al arrancar, `Ctrl+F1` en DOS) | funciona |
 | MT-32 / MT-32 ROM | no implementado (no hay emulación de MT-32 sin sistema operativo) |
 | Imágenes de CD y de disquete en la tarjeta (`IMGMOUNT`) | funciona |
-| Unidad de CD-ROM física, módem telefónico | no implementado |
+| Unidad de CD-ROM USB | discos de datos ISO 9660 en solo lectura |
+| Módem telefónico | no implementado |
 | Voodoo / 3dfx | no implementado |
 
 La máquina emulada es un 486DX2-66 (24000 ciclos, un 0,5 % por encima de 23880)
@@ -841,11 +842,61 @@ IPXNET PING
 Una vez conectado, lanza el asistente IPX del juego (por ejemplo `IPXSETUP.EXE` en
 DOOM). Comprobado en hardware real entre Pi 3, Pi 4B y Pi 400.
 
-## Imágenes de CD y de disquete (`IMGMOUNT`)
+## CD-ROM USB e imágenes de disco (`IMGMOUNT`)
 
-No hay unidad de CD-ROM física.  Una **imagen** en la tarjeta la monta el propio
-DOSBox y el juego la lee como si fuera un disco - ISO9660 para un CD, una imagen
-cruda para un disquete - con el `IMGMOUNT` de DOSBox.
+Conecta una unidad óptica USB compatible con Mass Storage Bulk-Only Transport
+antes de arrancar. Inserta un disco de datos ISO 9660 y móntalo desde DOS:
+
+```dos
+IMGMOUNT D USBCD1 -t cdrom
+DIR D:\
+```
+
+`USBCD1` es la primera unidad óptica detectada. Las siguientes se numeran
+`USBCD2`, etc. Las consultas de directorio detectan los cambios de disco y
+recargan la etiqueta, el directorio raíz y la caché, incluso con discos de
+igual capacidad. Si la unidad está vacía o cargando, devuelve un error de
+lectura; repite la operación cuando esté lista. Cierra los archivos antes de
+cambiar el disco. También puedes usar `IMGMOUNT -u D` y montar el siguiente.
+Las unidades físicas permiten leer datos ISO 9660 y audio CD digital.
+Se admiten hasta 99 pistas; en discos mixtos, el sistema de archivos debe
+estar en la primera pista. El límite de datos sigue siendo 2 GiB.
+
+El audio se mezcla en la salida de sonido configurada de la Pi mediante
+el canal `CDAUDIO`. Los juegos pueden controlarlo por MSCDEX.
+
+Mientras se produce audio PCM audible, el governor mantiene margen de CPU
+incluso en una pantalla estática, respetando el techo de reloj y el veto térmico.
+La salida acumula 80 ms antes de empezar y conserva las escrituras parciales.
+Los cuadros sin cambios conservan la imagen mostrada y evitan repetir el
+escalado y la transferencia DMA mientras el audio necesita tiempo de CPU.
+El mezclador entrega bloques de unos 10 ms sin esperar al vídeo. La acumulación
+inicial ocurre una sola vez: una cola vacía nunca retrasa los bloques nuevos.
+`MIXER /AUDIOSTATS` muestra la ocupación, las muestras descartadas o saturadas,
+los rellenos DMA incompletos, los cuadros ausentes y la mayor pausa entre bloques.
+La ocupación de la cola no incluye el audio que ya está en los búferes DMA.
+Para probarlo:
+
+```dos
+CDPLAY LIST
+CDPLAY PLAY 2
+CDPLAY PAUSE
+CDPLAY RESUME
+CDPLAY STATUS
+CDPLAY STOP
+```
+
+La unidad predeterminada es D:; `CDPLAY E: PLAY 2` selecciona otra.
+Las pistas de datos se rechazan para reproducción. Los CD de audio se montan
+con el mismo comando `IMGMOUNT`. La unidad debe admitir extracción digital
+MMC con `READ TOC` y `READ CD`. En USBODE, usa CUE/BIN o CHD con pistas de audio.
+
+Con USBODE, espera a que el emulador esté listo y su imagen esté montada antes
+de arrancar BM-DOS. Si USBODE arranca después, mantenlo encendido y conectado,
+y reinicia BM-DOS con Ctrl+Alt+Del antes de montar el disco. Los dispositivos
+USB se detectan durante el arranque.
+
+DOSBox también monta imágenes de disco guardadas en la tarjeta SD.
 
 Las rutas son **rutas del sistema de ficheros desde la raíz de la tarjeta**, no
 rutas de DOS:

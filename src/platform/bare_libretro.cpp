@@ -254,9 +254,8 @@ static void BareVideoRefresh (const void *data, unsigned width, unsigned height,
 
 static size_t BareAudioBatch (const int16_t *data, size_t frames)
 {
-	// Never blocks (bare_audio.cpp drops what does not fit).  Pacing to real
-	// time is the frame loop's job now: it lives in kernel.cpp, which is also
-	// the side that can tell whether DOSBox is still running.
+	// Submission never waits for the emulator. The audio backend retains partial
+	// writes; frame pacing stays in the frontend.
 	BareAudioQueue (data, static_cast<unsigned> (frames));
 
 	return frames;
@@ -1322,7 +1321,9 @@ void BareCoreRunFrame (void)
 		}
 	}
 
+	BareAudioPump ();
 	retro_run ();
+	BareAudioPump ();
 
 	if (s_MessageDeadline != 0 && BareMicros () > s_MessageDeadline)
 	{

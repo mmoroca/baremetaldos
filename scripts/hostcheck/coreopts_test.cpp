@@ -281,6 +281,7 @@ static void TestAgainstCore (int argc, char **argv)
 		{ "CORE_OPT_CPU_CYCLES_FINE",		"cpu_cycles_fine"	},
 		{ "CORE_OPT_CPU_CYCLES_MULTIPLIER_FINE",	"cpu_cycles_multiplier_fine" },
 		{ "CORE_OPT_CORE_VGA_REFRESH",		"vga_hz"		},
+		{ "CORE_OPT_FRAME_DUPING",		"frame_duping"		},
 		{ "CORE_OPT_IPX",			"ipx"			},
 		{ "CORE_OPT_VKBD_ENABLED",		"vkbd_enabled"		},
 		{ "CORE_OPT_JOYSTICK_FORCE_2AXIS",	"joystick_force_2axis"	},
@@ -330,6 +331,9 @@ static void TestFence (void)
 		"dosbox_core_option_handling is answered as \"disable\" so dosbox.conf wins");
 
 	const char *pIpx = bare_coreopts::Lookup ("dosbox_core_ipx");
+	const char *pDuping = bare_coreopts::Lookup ("dosbox_core_frame_duping");
+	Expect (pDuping != nullptr && strcmp (pDuping, "true") == 0,
+		"unchanged frames use the frontend's retained framebuffer");
 	Expect (pIpx != nullptr && strcmp (pIpx, "true") == 0,
 		"dosbox_core_ipx es respondida como \"true\" (CoreOptionValue(bool)::toString)");
 

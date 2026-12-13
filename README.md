@@ -70,7 +70,7 @@ Want to build it yourself? See [Building from scratch](#building-from-scratch).
 - [Configuration: `config.txt` and `dosbox.conf`](#configuration-configtxt-and-dosboxconf)
 - [MIDI with a SoundFont](#midi-with-a-soundfont)
 - [Networking and IPX](#networking-and-ipx)
-- [CD and floppy images (`IMGMOUNT`)](#cd-and-floppy-images-imgmount)
+- [USB CD-ROM and disc images (`IMGMOUNT`)](#usb-cd-rom-and-disc-images-imgmount)
 - [Keys](#keys)
 - [USB gamepads](#usb-gamepads)
 - [The status panel](#the-status-panel)
@@ -109,7 +109,8 @@ What works today:
 | Built-in BIOS-style Setup utility (`F2`/`DEL` at boot, `Ctrl+F1` in DOS) | works |
 | MT-32 / MT-32 ROM | not implemented (no MT-32 emulation on bare metal) |
 | CD and floppy images on the card (`IMGMOUNT`) | works |
-| Physical CD-ROM drive, dial-up modem | not implemented |
+| USB CD-ROM drive | ISO 9660 data discs, audio CDs and mixed-mode CD audio |
+| Dial-up modem | not implemented |
 | Voodoo / 3dfx | not implemented |
 
 The emulated machine is a 486DX2-66 (24000 cycles, 0.5 % above 23880) unless
@@ -835,11 +836,64 @@ IPXNET PING
 Once connected, launch the game's IPX network setup (for example `IPXSETUP.EXE`
 in DOOM). Verified on real hardware across Pi 3, Pi 4B and Pi 400.
 
-## CD and floppy images (`IMGMOUNT`)
+## USB CD-ROM and disc images (`IMGMOUNT`)
 
-There is no physical CD-ROM drive.  An **image** on the card is mounted by DOSBox
-itself and the game reads it as if it were a disc - ISO9660 for a CD, a raw image
-for a floppy - with DOSBox's own `IMGMOUNT`.
+Connect a USB optical drive that supports Mass Storage Bulk-Only Transport
+before booting. Insert an ISO 9660 data disc, then mount it at the DOS prompt:
+
+```dos
+IMGMOUNT D USBCD1 -t cdrom
+DIR D:\
+```
+
+`USBCD1` is the first detected optical drive. Additional drives are numbered
+`USBCD2`, and so on. DOS directory queries detect disc changes and reload the
+volume label, root directory and cached sectors, including when both discs
+have the same capacity. An empty or loading drive returns a read error; retry
+after the replacement disc is ready. Close files before changing discs.
+You can also unmount with `IMGMOUNT -u D` and mount the next disc explicitly.
+Physical drives support read-only ISO 9660 data access and digital CD audio.
+Discs may contain up to 99 tracks; a mixed-mode disc's filesystem must be on
+the first track. The data-disc size limit remains 2 GiB.
+
+Audio is mixed into the Pi's configured sound output through the `CDAUDIO`
+channel. Games can control playback through MSCDEX.
+
+While audible PCM is being produced, the governor keeps CPU headroom even on a
+static DOS screen, subject to the configured clock ceiling and thermal veto.
+Audio output starts with an 80 ms prebuffer and retains partial device writes.
+Unchanged video frames reuse the displayed picture, avoiding repeated scaling
+and DMA uploads while audio needs CPU time.
+Audio is submitted from the mixer in roughly 10 ms batches, independently of
+video updates. Startup prebuffering runs once; an empty device queue never
+holds back new audio, because DMA buffers may still be playing.
+Use `MIXER /AUDIOSTATS` to inspect hardware occupancy, pending frames, dropped
+samples, clipping, actual short DMA refills and missing frames, and the largest
+gap between audio batches. Counters start at boot; the largest gap may include
+pauses in emulation. The queue occupancy excludes samples already in DMA.
+To test it directly:
+
+```dos
+CDPLAY LIST
+CDPLAY PLAY 2
+CDPLAY PAUSE
+CDPLAY RESUME
+CDPLAY STATUS
+CDPLAY STOP
+```
+
+`CDPLAY` uses drive D: by default; `CDPLAY E: PLAY 2` selects another drive.
+`LIST` distinguishes data and audio tracks, and playback rejects data tracks.
+Pure audio CDs can be mounted with the same `IMGMOUNT` command. The drive must
+support MMC `READ TOC` and `READ CD` digital audio extraction. For USBODE, load
+a CUE/BIN or CHD containing audio tracks; a plain ISO contains only data.
+
+For USBODE, wait until the emulator is ready and its disc image is mounted
+before booting BM-DOS. If USBODE starts later, keep it powered and connected,
+then reboot BM-DOS with Ctrl+Alt+Del before mounting the disc. USB devices
+are enumerated during boot.
+
+DOSBox also mounts disc images stored on the SD card.
 
 Paths are **host paths from the root of the card**, not DOS paths:
 
@@ -1101,6 +1155,7 @@ make distclean       # remove build/ and third_party/ (keeps opt/)
 | `check-logtee` | the buffered SD log mirror, re-entrancy and discard (`bare_logtee.cpp`) |
 | `check-net` | Ethernet/WLAN device selection, IPv4 formatting and panel states (`bare_net.cpp`) |
 | `check-sdlnet` | the IPX-over-UDP `SDL_net` shim against host sockets/stubs |
+| `check-audio-clock` | the real mixer callback under libretro's drain-all contract, PCM continuity, fixed sample rates, clipping counters, audio activity/clock policy, prebuffering, partial writes, subframe submission and DMA underrun accounting |
 | `check-scaling` | aspect ratio and screen usage of the scaler, per mode |
 | `check-dynarec` | the page-table walk that makes the JIT cache executable |
 | `check-coreopts` | the CPU cycles the frontend asks the core for |
