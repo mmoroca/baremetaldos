@@ -551,9 +551,45 @@ void ComputeDestination (unsigned nSrcWidth, unsigned nSrcHeight)
 	}
 }
 
+// Circle maps VideoCore's framebuffer memory above ARM RAM as ATTRINDX_DEVICE
+// (translationtable64.cpp:137-147).  On AArch64, any unaligned store to Device
+// memory raises a synchronous Alignment Fault (Data Abort).  GCC targeting
+// Cortex-A53 (Pi 3) auto-vectorises contiguous u32 loops (such as MixRow) into
+// 128-bit NEON stores (`str q`), which faulted when BareVideoPresentGrid()
+// scaled the 640x448 Setup grid to 1280x720 (nDstW=1029, nDstX=125 -> byte
+// offset 500, not 16-byte aligned).  Writing through `volatile u32` guarantees
+// strictly 32-bit aligned stores to Device memory across all CPUs and offsets.
+constexpr unsigned MaxDeviceRowPixels = 2048u;
+alignas(16) u32 s_DeviceRowScratch[MaxDeviceRowPixels];
+
+static inline void WriteFramebufferRow (u32 *pDst, const u32 *pSrc, unsigned nCount)
+{
+	volatile u32 *pOut = pDst;
+	for (unsigned i = 0; i < nCount; i++)
+	{
+		pOut[i] = pSrc[i];
+	}
+}
+
+static inline void FillFramebufferSpan (u32 *pDst, u32 nColor, unsigned nCount)
+{
+	volatile u32 *pOut = pDst;
+	for (unsigned i = 0; i < nCount; i++)
+	{
+		pOut[i] = nColor;
+	}
+}
+
 void FillRect (u32 *pDst, unsigned nPitch, unsigned nX, unsigned nY,
 	       unsigned nWidth, unsigned nHeight, u32 nColor)
 {
+	if (nX >= s_nModeWidth || nWidth == 0)
+	{
+		return;
+	}
+	const unsigned nSpan = (nX + nWidth <= s_nModeWidth)
+			     ? nWidth : (s_nModeWidth - nX);
+
 	for (unsigned y = 0; y < nHeight; y++)
 	{
 		if (nY + y >= s_nModeHeight)
@@ -561,11 +597,7 @@ void FillRect (u32 *pDst, unsigned nPitch, unsigned nX, unsigned nY,
 			break;
 		}
 
-		u32 *pRow = pDst + (nY + y) * nPitch + nX;
-		for (unsigned x = 0; x < nWidth && nX + x < s_nModeWidth; x++)
-		{
-			pRow[x] = nColor;
-		}
+		FillFramebufferSpan (pDst + (nY + y) * nPitch + nX, nColor, nSpan);
 	}
 }
 
@@ -1552,9 +1584,16 @@ static void PresentVisible (const u32 *pPixels, unsigned nWidth, unsigned nHeigh
 		// 1:1, straight rows with centring.
 		for (unsigned nY = 0; nY < nHeight; nY++)
 		{
-			memcpy (pOutBase + nY * nOutPitch,
-				pPixels + nY * nSrcPitch,
-				nWidth * sizeof (u32));
+			u32 *pDstRow = pOutBase + nY * nOutPitch;
+			const u32 *pSrcRow = pPixels + nY * nSrcPitch;
+			if (bUseDMA)
+			{
+				memcpy (pDstRow, pSrcRow, nWidth * sizeof (u32));
+			}
+			else
+			{
+				WriteFramebufferRow (pDstRow, pSrcRow, nWidth);
+			}
 		}
 	}
 	else if (s_pRowBuffer != nullptr)
@@ -1573,8 +1612,15 @@ static void PresentVisible (const u32 *pPixels, unsigned nWidth, unsigned nHeigh
 				ResampleRowFast (pPixels + nSrcY * nSrcPitch, nWidth,
 						 s_pRowBuffer, s_nDstWidth);
 
-				memcpy (pOutBase + nY * nOutPitch,
-					s_pRowBuffer, s_nDstWidth * sizeof (u32));
+				u32 *pDstRow = pOutBase + nY * nOutPitch;
+				if (bUseDMA)
+				{
+					memcpy (pDstRow, s_pRowBuffer, s_nDstWidth * sizeof (u32));
+				}
+				else
+				{
+					WriteFramebufferRow (pDstRow, s_pRowBuffer, s_nDstWidth);
+				}
 			}
 		}
 		else
@@ -1621,10 +1667,17 @@ static void PresentVisible (const u32 *pPixels, unsigned nWidth, unsigned nHeigh
 					}
 				}
 
+				u32 *pDstRow = pOutBase + nY * nOutPitch;
 				if (nMix == 0 || nY1 == nY0)
 				{
-					memcpy (pOutBase + nY * nOutPitch,
-						pRowA, s_nDstWidth * sizeof (u32));
+					if (bUseDMA)
+					{
+						memcpy (pDstRow, pRowA, s_nDstWidth * sizeof (u32));
+					}
+					else
+					{
+						WriteFramebufferRow (pDstRow, pRowA, s_nDstWidth);
+					}
 					continue;
 				}
 
@@ -1635,8 +1688,23 @@ static void PresentVisible (const u32 *pPixels, unsigned nWidth, unsigned nHeigh
 					nRowB = nY1;
 				}
 
-				MixRow (pRowA, pRowB, pOutBase + nY * nOutPitch,
-					s_nDstWidth, nMix);
+				if (bUseDMA)
+				{
+					MixRow (pRowA, pRowB, pDstRow, s_nDstWidth, nMix);
+				}
+				else if (s_nDstWidth <= MaxDeviceRowPixels)
+				{
+					MixRow (pRowA, pRowB, s_DeviceRowScratch, s_nDstWidth, nMix);
+					WriteFramebufferRow (pDstRow, s_DeviceRowScratch, s_nDstWidth);
+				}
+				else
+				{
+					volatile u32 *pOut = pDstRow;
+					for (unsigned nX = 0; nX < s_nDstWidth; nX++)
+					{
+						pOut[nX] = MixPixel (pRowA[nX], pRowB[nX], nMix);
+					}
+				}
 			}
 		}
 	}
@@ -1650,9 +1718,20 @@ static void PresentVisible (const u32 *pPixels, unsigned nWidth, unsigned nHeigh
 			const u32 *pSrcRow = pPixels + nSrcY * nSrcPitch;
 			u32 *pOut = pOutBase + nY * nOutPitch;
 
-			for (unsigned nX = 0; nX < s_nDstWidth; nX++)
+			if (bUseDMA)
 			{
-				pOut[nX] = pSrcRow[nX * nWidth / s_nDstWidth];
+				for (unsigned nX = 0; nX < s_nDstWidth; nX++)
+				{
+					pOut[nX] = pSrcRow[nX * nWidth / s_nDstWidth];
+				}
+			}
+			else
+			{
+				volatile u32 *pDevOut = pOut;
+				for (unsigned nX = 0; nX < s_nDstWidth; nX++)
+				{
+					pDevOut[nX] = pSrcRow[nX * nWidth / s_nDstWidth];
+				}
 			}
 		}
 	}
@@ -2136,10 +2215,7 @@ void BareVideoFill (u32 nColor)
 
 	u32 *pWords = FrameBufferWords ();
 	const u32 nWords = nSize / static_cast<u32> (sizeof (u32));
-	for (u32 nI = 0; nI < nWords; nI++)
-	{
-		pWords[nI] = nColor;
-	}
+	FillFramebufferSpan (pWords, nColor, nWords);
 
 	// Circle maps normal RAM as cacheable, and this is the one write in the
 	// port that fills megabytes at once, right in front of a scanout that does
@@ -2353,8 +2429,8 @@ void BareVideoPresentGrid (const u8 *pChars, const u32 *pFg, const u32 *pBg,
 		{
 			RenderGridSourceRow (pChars, pFg, pBg, nCols, nY, nCharW, nCharH,
 					     s_GridSrcRow);
-			memcpy (pFB + (nDstY + nY) * nPitch + nDstX,
-				s_GridSrcRow, nSrcW * sizeof (u32));
+			WriteFramebufferRow (pFB + (nDstY + nY) * nPitch + nDstX,
+					     s_GridSrcRow, nSrcW);
 		}
 	}
 	else
@@ -2420,7 +2496,7 @@ void BareVideoPresentGrid (const u8 *pChars, const u32 *pFg, const u32 *pBg,
 				u32 *pDst = pFB + (nDstY + nY) * nPitch + nDstX;
 				if (nMix == 0 || nY1 == nY0)
 				{
-					memcpy (pDst, pRowA, nDstW * sizeof (u32));
+					WriteFramebufferRow (pDst, pRowA, nDstW);
 					continue;
 				}
 
@@ -2431,7 +2507,20 @@ void BareVideoPresentGrid (const u8 *pChars, const u32 *pFg, const u32 *pBg,
 					ResampleRowFast (s_GridSrcRow, nSrcW, pRowB, nDstW);
 					nRowB = nY1;
 				}
-				MixRow (pRowA, pRowB, pDst, nDstW, nMix);
+
+				if (nDstW <= MaxDeviceRowPixels)
+				{
+					MixRow (pRowA, pRowB, s_DeviceRowScratch, nDstW, nMix);
+					WriteFramebufferRow (pDst, s_DeviceRowScratch, nDstW);
+				}
+				else
+				{
+					volatile u32 *pOut = pDst;
+					for (unsigned nX = 0; nX < nDstW; nX++)
+					{
+						pOut[nX] = MixPixel (pRowA[nX], pRowB[nX], nMix);
+					}
+				}
 			}
 		}
 		else
@@ -2447,7 +2536,7 @@ void BareVideoPresentGrid (const u8 *pChars, const u32 *pFg, const u32 *pBg,
 							     nCharW, nCharH, s_GridSrcRow);
 					nCachedY = nSrcY;
 				}
-				u32 *pDst = pFB + (nDstY + nY) * nPitch + nDstX;
+				volatile u32 *pDst = pFB + (nDstY + nY) * nPitch + nDstX;
 				for (unsigned nX = 0; nX < nDstW; nX++)
 				{
 					pDst[nX] = s_GridSrcRow[nX * nSrcW / nDstW];

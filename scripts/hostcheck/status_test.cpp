@@ -573,6 +573,58 @@ int main (void)
 		       "footer modo fuera de rango vuelve a 0 (oculto)");
 	}
 
+	std::printf ("\n[8] BareVideoPresentGrid (Setup 80x28) a 1280x720 (nDstX impar) y 640x480\n");
+	{
+		constexpr unsigned kCols = 80u;
+		constexpr unsigned kRows = 28u;
+		constexpr u32 kBg = 0x000000AAu;
+		// Use identical fg/bg so the test is independent of status_test's mock font.
+		std::vector<u8> Chars (kCols * kRows, static_cast<u8> (' '));
+		std::vector<u32> Fg (kCols * kRows, kBg);
+		std::vector<u32> Bg (kCols * kRows, kBg);
+
+		// 1280x720: nDstW=1029, nDstX=125 (byte offset 500, not 16-byte aligned).
+		SetMode (1280, 720);
+		BareVideoFill (0x00112233u);
+		BareVideoPresentGrid (Chars.data (), Fg.data (), Bg.data (), kCols, kRows);
+
+		const u32 *pFB = FrameBufferWords ();
+		const u32 nPitch = s_pFrameBuffer->GetPitch () / 4u;
+		bool bMarginsBlack = true;
+		for (unsigned y = 0; y < 720u; y += 71u)
+		{
+			if (pFB[y * nPitch + 0u] != 0u || pFB[y * nPitch + 124u] != 0u
+			    || pFB[y * nPitch + 1154u] != 0u || pFB[y * nPitch + 1279u] != 0u)
+			{
+				bMarginsBlack = false;
+			}
+		}
+		Check (bMarginsBlack, "1280x720: margenes izquierdo y derecho (x=0..124, 1154..1279) en negro");
+
+		bool bGridBlue = true;
+		for (unsigned y : { 0u, 1u, 2u, 360u, 718u, 719u })
+		{
+			if (pFB[y * nPitch + 125u] != kBg || pFB[y * nPitch + 640u] != kBg
+			    || pFB[y * nPitch + 1153u] != kBg)
+			{
+				bGridBlue = false;
+			}
+		}
+		Check (bGridBlue, "1280x720: rejilla escalada (incl. fila 1 mezclada) intacta en x=125..1153");
+
+		// 640x480: 1:1 exacto (nDstX=0, nDstY=16, nDstH=448).
+		SetMode (640, 480);
+		BareVideoFill (0x00112233u);
+		BareVideoPresentGrid (Chars.data (), Fg.data (), Bg.data (), kCols, kRows);
+		const u32 *pFB640 = FrameBufferWords ();
+		const u32 nPitch640 = s_pFrameBuffer->GetPitch () / 4u;
+		Check (pFB640[0u] == 0u && pFB640[15u * nPitch640] == 0u
+		       && pFB640[464u * nPitch640] == 0u && pFB640[479u * nPitch640] == 0u,
+		       "640x480: franjas superior (0..15) e inferior (464..479) en negro");
+		Check (pFB640[16u * nPitch640] == kBg && pFB640[463u * nPitch640 + 639u] == kBg,
+		       "640x480: rejilla 1:1 exacta en y=16..463");
+	}
+
 	BareVideoDeinit ();
 
 	std::printf ("\n%s (%u fallos)\n", s_nFails == 0 ? "TODO BIEN" : "HAY FALLOS", s_nFails);
